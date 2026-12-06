@@ -9,13 +9,14 @@ This document separates implemented source from validated execution.
 | Model file size and SHA-256 verification | Both public model files verified locally |
 | OpenCV JSON gallery interoperability | Checked using OpenCV 4.14 |
 | Model inference on a development computer | YuNet detection, SFace embedding, and local enrollment passed using an upstream sample image |
-| ACAP SDK 13 target compilation | Pending; local environment has no Docker engine |
+| ACAP SDK 13 target compilation | Passed: aarch64 compilation, linking, manifest validation and EAP packaging in GitHub Actions |
 | EAP installation on AXIS Q1728 / OS 13.0.114 | Pending camera access |
 | On-camera recognition and sustained performance | Pending camera test |
 
-Portable tests cannot validate VDO behavior, camera graphics, target linkage,
-dynamic-user permissions, or sustained inference performance. These require the
-SDK build and actual camera test.
+Portable tests do not validate target compilation or camera behavior. The SDK
+build has now passed; VDO behavior, camera graphics, runtime library loading,
+dynamic-user permissions and sustained inference performance still require an
+actual camera test.
 
 Development-computer inference was exercised with OpenCV 4.14.0 and the exact
 checksum-pinned public models. The test used OpenCV's public sample image,
@@ -27,7 +28,20 @@ Observed host smoke-test output: one detected face, a 128-component embedding,
 cosine similarity 1.0 against the same reference, and no detections in a blank
 image. Self-matching checks pipeline consistency only.
 
-Automatic GitHub builds are configured but have not yet been observed running.
+## First SDK build
+
+[GitHub Actions run 47715419141](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/47715419141)
+passed for commit `6ef47ad16530df5172d5510a56c1189e74bdb0de`. Both the portable
+checks and the aarch64 cross-compilation job succeeded. The build compiled
+OpenCV and both application source files, linked the executable, validated the
+manifest, and created `Face_Recognition_Lab_0_1_0_aarch64.eap`.
+
+That automatic build used a synthetic vendor ID solely for compilation and
+packaging validation. Its EAP was discarded intentionally. It is not an
+installation artifact for a camera. A manual build with the vendor ID from the
+camera's installed Developer Mode app is still required, followed by the
+hardware tests below. The manual artifact job was skipped as expected in this
+push-triggered run.
 
 ## First camera test
 
@@ -53,8 +67,8 @@ Record the date, Git commit, EAP checksum and exact camera firmware before testi
 | --- | --- |
 | Date / commit | Pending |
 | Camera / firmware | AXIS Q1728 / 13.0.114 (user-reported target) |
-| EAP SHA-256 | Pending build |
-| SDK build | Pending |
+| EAP SHA-256 | Pending build with the camera's Developer Mode vendor ID |
+| SDK build | Passed for the commit recorded above; camera-specific build pending |
 | Installation | Pending |
 | Detection / recognition | Pending |
 | One-face processed FPS | Pending measurement |
