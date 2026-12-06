@@ -13,7 +13,7 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev).
 | Models | OpenCV YuNet + SFace |
 | Execution | On-camera CPU, one OpenCV thread |
 | Package | `face_recognition`, version 0.1.0 |
-| Status | Experimental source preview; camera validation pending |
+| Status | Experimental; SDK aarch64 build passed, camera validation pending |
 
 This version deliberately uses OpenCV's CPU backend. The camera has a DLPU, but
 these ONNX models have **not** been converted or validated for that accelerator.
@@ -165,9 +165,12 @@ control decision logic in this project.
 
 See [validation status and the camera checklist](docs/VALIDATION.md).
 
-The source is designed for the stated target. Successful SDK compilation,
-installation, on-camera inference, and sustained performance remain separate
-validation steps. No claim of real-time performance or biometric accuracy is made.
+The first [SDK aarch64 build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/47715419141),
+including compilation, linking, manifest validation and EAP packaging. That
+automatic check used a synthetic vendor ID and discarded its package. Building
+with the camera's Developer Mode vendor ID, installation, on-camera inference
+and sustained performance still require validation. No claim of real-time
+performance or biometric accuracy is made.
 
 Portable checks:
 
@@ -201,7 +204,7 @@ private photos or a camera.
 
 ## Roadmap
 
-- Complete the first SDK build and Q1728 camera test, recording exact results.
+- Build with the camera's Developer Mode vendor ID and complete the Q1728 camera test, recording exact results.
 - Add a live app interface with face names and enrollment management.
 - Add camera events or MQTT integration after stable identification is established.
 - Evaluate DLPU-compatible models and the complete conversion pipeline.
