@@ -1,0 +1,2 @@
+# Keep enrollment on the OpenCV 4.x model implementation used by the camera.
+opencv-python-headless==4.14.0.94

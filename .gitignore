@@ -1,0 +1,52 @@
+# Personal enrollment data and device configuration
+/private/
+/app/localdata/
+/.env
+/.env.*
+/config.local.*
+*gallery*.json
+*gallery*.yml
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+
+# Public model binaries are downloaded with verified checksums
+/models/*
+!/models/README.md
+/app/model/
+*.onnx
+*.tflite
+
+# Build artifacts and local tooling
+/dist/
+/build/
+*.eap
+*.eap.sig
+*.o
+*.so
+*.so.*
+/app/face_recognition
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.log
+
+# Photos must never become repository content by accident
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tif
+*.tiff
+*.heic
+*.heif
+*.avif
+*.mp4
+*.avi
