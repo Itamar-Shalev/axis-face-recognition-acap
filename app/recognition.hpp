@@ -24,6 +24,10 @@ public:
 
     RecognitionResult recognize(const cv::Mat& bgr, const cv::Mat& face_row);
 
+    // Extract from a full-resolution aligned face, including before the first
+    // person is enrolled. The GUI runtime owns gallery matching and persistence.
+    std::vector<float> extract(const cv::Mat& bgr, const cv::Mat& face_row);
+
     bool enrolled() const noexcept { return !people_.empty(); }
     std::size_t peopleCount() const noexcept { return people_.size(); }
     std::size_t templateCount() const noexcept;

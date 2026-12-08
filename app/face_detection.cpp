@@ -3,10 +3,12 @@
 // On-camera YuNet + SFace inference. Both models run on the CPU in this version.
 #include "detection_utils.hpp"
 #include "recognition.hpp"
+#include "lab_runtime.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/dnn.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/objdetect.hpp>
 
 #include <bbox.h>
@@ -23,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <poll.h>
@@ -34,8 +37,8 @@
 namespace {
 constexpr const char* kAppName = "face_recognition";
 constexpr unsigned int kInput = 1;
-constexpr unsigned int kCaptureWidth = 640;
-constexpr unsigned int kCaptureHeight = 360;
+constexpr unsigned int kCaptureWidth = 1280;
+constexpr unsigned int kCaptureHeight = 720;
 constexpr std::size_t kMaxVisibleFaces = 32;
 volatile sig_atomic_t running = 1;
 volatile sig_atomic_t reload_gallery = 0;
@@ -123,10 +126,10 @@ public:
     Boxes(const Boxes&) = delete;
     Boxes& operator=(const Boxes&) = delete;
     ~Boxes() { clear_noexcept(); if (box_) bbox_destroy(box_); }
-    void draw(const std::vector<Observation>& observations) {
+    void draw(const std::vector<face_lab::VisibleFace>& observations) {
         if (!bbox_clear(box_)) throw std::runtime_error("Cannot clear previous bounding boxes");
         for (const auto& face : observations) {
-            if (!bbox_color(box_, face.evaluated ? (face.identity.known ? green_ : orange_) : blue_))
+            if (!bbox_color(box_, face.state == "recognized" ? green_ : face.state == "unknown" ? orange_ : blue_))
                 throw std::runtime_error("Cannot set bounding-box color");
             const auto& b = face.box;
             if (!bbox_rectangle(box_, b.left, b.top, b.right, b.bottom))
@@ -158,54 +161,104 @@ void help() {
     std::cout << "Face Recognition Lab (CPU)\n"
         "Usage: face_recognition [detector.onnx] [options]\n"
         "  --fps 1..15                Capture rate; default 3\n"
-        "  --score 0.1..1             Face detection threshold; default 0.8\n"
+        "  --score 0.1..1             Legacy initial score; GUI settings take precedence\n"
         "  --nms 0.1..1               Overlap suppression threshold; default 0.3\n"
         "  --top-k 1..5000            Detector candidate cap; default 500\n"
         "  --max-faces 1..20          Identity checks per frame; default 5\n"
         "  --recognition-model PATH   SFace ONNX model\n"
         "  --gallery PATH             Local enrollment JSON; default localdata/gallery.json\n"
-        "  --match-threshold 0..1     Cosine match threshold; default 0.5\n"
+        "  --match-threshold 0..1     Legacy option; set matching threshold in GUI\n"
         "  --no-recognition           Detection-only diagnostic mode\n"
         "  --help                     Show this help\n"
-        "Capture requests RGB 640x360. Up to 32 largest faces have video boxes.\n"
+        "Capture requests RGB 1280x720; detector longest side 640. Up to 32 faces have boxes.\n"
         "Recognition checks the largest faces first, up to --max-faces.\n"
         "SIGHUP reloads the gallery. SIGTERM/SIGINT clear the overlay and stop.\n";
 }
 
-std::string identity_summary(const std::vector<Observation>& observations, bool enrolled) {
-    if (!enrolled) return "gallery not enrolled; detection only";
-    std::ostringstream output;
-    output << std::fixed << std::setprecision(3);
-    for (std::size_t i = 0; i < observations.size(); ++i) {
-        if (i) output << "; ";
-        output << "face " << (i + 1) << ": ";
-        const auto& face = observations[i];
-        if (!face.evaluated) output << "Not evaluated (per-frame limit)";
-        else output << face.identity.name << " cosine=" << face.identity.score;
+std::string jpeg_bytes(const cv::Mat& bgr, int quality = 80) {
+    std::vector<unsigned char> output;
+    if (!cv::imencode(".jpg", bgr, output, {cv::IMWRITE_JPEG_QUALITY, quality}))
+        throw std::runtime_error("JPEG encoding failed");
+    return std::string(reinterpret_cast<const char*>(output.data()), output.size());
+}
+
+face_lab::FaceSample measure_face(const cv::Mat& source, const cv::Mat& row,
+                                  const facelab::NormalizedBox& box,
+                                  const face_lab::Json& settings) {
+    const auto* p = row.ptr<float>();
+    face_lab::FaceSample sample;
+    sample.box = box;
+    sample.detection_score = p[14];
+    sample.face_width = (box.right - box.left) * source.cols;
+    sample.face_height = (box.bottom - box.top) * source.rows;
+    sample.eye_distance = std::hypot(p[4] - p[6], p[5] - p[7]);
+    const cv::Rect bounds(0, 0, source.cols, source.rows);
+    const int crop_left = static_cast<int>(std::floor(p[0]));
+    const int crop_top = static_cast<int>(std::floor(p[1]));
+    const auto crop = cv::Rect(crop_left, crop_top,
+        static_cast<int>(std::ceil(p[0] + p[2])) - crop_left,
+        static_cast<int>(std::ceil(p[1] + p[3])) - crop_top) & bounds;
+    if (crop.width < 2 || crop.height < 2) {
+        sample.quality_reasons.push_back("invalid_crop");
+        return sample;
     }
-    return output.str();
+    cv::Mat gray, normalized, laplacian;
+    cv::cvtColor(source(crop), gray, cv::COLOR_BGR2GRAY);
+    cv::resize(gray, normalized, cv::Size(128, 128), 0, 0, cv::INTER_AREA);
+    cv::Laplacian(normalized, laplacian, CV_64F);
+    cv::Scalar mean, deviation;
+    cv::meanStdDev(laplacian, mean, deviation);
+    sample.blur = deviation[0] * deviation[0];
+    if (std::min(sample.face_width, sample.face_height) < settings.at("min_face_pixels").get<int>())
+        sample.quality_reasons.push_back("face_too_small");
+    if (sample.eye_distance < settings.at("min_eye_distance").get<int>())
+        sample.quality_reasons.push_back("eyes_too_close");
+    if (sample.blur < settings.at("min_blur").get<int>())
+        sample.quality_reasons.push_back("image_blurred");
+    if (p[0] < 0 || p[1] < 0 || p[0] + p[2] > source.cols || p[1] + p[3] > source.rows)
+        sample.quality_reasons.push_back("face_clipped");
+    for (int point = 4; point < 14; point += 2) {
+        if (p[point] < 0 || p[point] >= source.cols || p[point + 1] < 0 || p[point + 1] >= source.rows) {
+            sample.quality_reasons.push_back("landmarks_clipped");
+            break;
+        }
+    }
+    // Reject degenerate alignment rather than registering corrupted templates.
+    if (sample.eye_distance > p[2] * .95 || p[2] <= 0 || p[3] <= 0)
+        sample.quality_reasons.push_back("invalid_landmarks");
+    const double factor = std::min(1.0, 240.0 / std::max(crop.width, crop.height));
+    cv::Mat thumbnail;
+    cv::resize(source(crop), thumbnail,
+        cv::Size(std::max(1, static_cast<int>(crop.width * factor)), std::max(1, static_cast<int>(crop.height * factor))),
+        0, 0, cv::INTER_AREA);
+    sample.thumbnail = jpeg_bytes(thumbnail, 82);
+    if (sample.thumbnail.size() > 32768) sample.thumbnail = jpeg_bytes(thumbnail, 55);
+    if (sample.thumbnail.size() > 32768) sample.thumbnail.clear();
+    return sample;
 }
 
 int run(const facelab::Config& config) {
     install_signal_handlers();
     cv::setNumThreads(1);
+    face_lab::EventDispatcher events;
+    const std::filesystem::path gallery_path(config.gallery);
+    if (gallery_path.filename() != "gallery.json")
+        throw std::invalid_argument("The GUI runtime requires a gallery.json filename");
+    face_lab::LabRuntime runtime(gallery_path.parent_path().empty() ? "." : gallery_path.parent_path().string(), events);
+    std::string startup_error;
+    if (!events.configure(runtime.event_config(), startup_error))
+        throw std::runtime_error("Invalid stored event configuration: " + startup_error);
+    if (!events.start(startup_error))
+        throw std::runtime_error("Cannot start event dispatcher: " + startup_error);
+    face_lab::HttpApi api([&runtime](const face_lab::HttpRequest& request) { return runtime.handle(request); });
+    if (!api.start(startup_error)) throw std::runtime_error("Cannot start application API: " + startup_error);
+
     const auto detector = cv::FaceDetectorYN::create(
-        config.model, "", cv::Size(kCaptureWidth, kCaptureHeight),
-        config.score, config.nms, config.top_k,
+        config.model, "", cv::Size(640, 360), config.score, config.nms, config.top_k,
         cv::dnn::DNN_BACKEND_OPENCV, cv::dnn::DNN_TARGET_CPU);
     if (detector.empty()) throw std::runtime_error("Cannot create YuNet face detector");
-
-    std::unique_ptr<facelab::FaceGallery> gallery;
-    if (config.recognition) {
-        gallery = std::make_unique<facelab::FaceGallery>(
-            config.recognition_model, config.gallery, config.match_threshold, 0.05F);
-        syslog(LOG_INFO, "Gallery loaded: %zu people, %zu reference templates",
-               gallery->peopleCount(), gallery->templateCount());
-        if (!gallery->enrolled())
-            syslog(LOG_NOTICE, "No enrollment gallery. Detecting faces only; upload a gallery then restart or send SIGHUP.");
-    } else {
-        syslog(LOG_NOTICE, "Recognition disabled by --no-recognition; detecting faces only");
-    }
+    std::unique_ptr<facelab::FaceGallery> recognizer;
+    if (config.recognition) recognizer = std::make_unique<facelab::FaceGallery>(config.recognition_model, "");
     if (!running) return EXIT_SUCCESS;
 
     Error error;
@@ -219,43 +272,40 @@ int run(const facelab::Config& config) {
     const auto width = vdo_map_get_uint32(info.get(), "width", 0);
     const auto height = vdo_map_get_uint32(info.get(), "height", 0);
     const auto pitch = vdo_map_get_uint32(info.get(), "pitch", 0);
-    if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
-        pitch < width * 3u || pitch > 65536u)
+    if (width == 0 || height == 0 || width > 4096 || height > 4096 || pitch < width * 3u || pitch > 65536u)
         throw std::runtime_error("Unexpected RGB frame dimensions or row pitch");
     if (vdo_map_get_uint32(info.get(), "format", VDO_FORMAT_RGB) != VDO_FORMAT_RGB)
         throw std::runtime_error("VDO did not return packed RGB24");
-    detector->setInputSize(cv::Size(static_cast<int>(width), static_cast<int>(height)));
+    const double detector_scale = std::min(1.0, 640.0 / std::max(width, height));
+    const cv::Size detector_size(std::max(1, static_cast<int>(width * detector_scale)),
+                                 std::max(1, static_cast<int>(height * detector_scale)));
+    detector->setInputSize(detector_size);
     const int fd = vdo_stream_get_fd(stream.get(), error.out());
     if (fd < 0) throw std::runtime_error("Cannot get VDO stream descriptor: " + error.message());
     Boxes boxes;
     if (!vdo_stream_start(stream.get(), error.out()))
         throw std::runtime_error("Cannot start VDO stream: " + error.message());
     StopStream stop{stream.get()};
-    syslog(LOG_INFO,
-           "Started CPU face recognition: RGB %ux%u pitch=%u requested_fps=%.1f threads=1 score=%.2f match=%.2f max_faces=%d. Names are in App log; boxes are on video.",
-           width, height, pitch, config.fps, config.score, config.match_threshold, config.max_faces);
-
+    syslog(LOG_INFO, "Face Recognition Lab 0.2.0: RGB %ux%u pitch=%u, detector %dx%d, CPU, requested_fps=%.1f. Open Apps > Face Recognition Lab > Open.",
+        width, height, pitch, detector_size.width, detector_size.height, config.fps);
     auto last_frame = Clock::now();
     auto last_report = last_frame;
-    auto last_identity = last_frame - std::chrono::seconds(5);
-    std::string previous_identities;
     std::size_t processed = 0;
-    double inference_ms = 0.0;
-    cv::Mat bgr;
+    double total_ms = 0;
+    cv::Mat bgr, detection_image;
     while (running) {
         if (reload_gallery) {
             reload_gallery = 0;
+            runtime.reload_gallery();
             boxes.clear_if_visible();
-            previous_identities.clear();
-            if (gallery) {
-                gallery->reload(); // Invalid data fails closed by throwing.
-                syslog(LOG_INFO, "Gallery reloaded: %zu people, %zu reference templates",
-                       gallery->peopleCount(), gallery->templateCount());
-            }
+            syslog(LOG_INFO, "Private gallery reloaded");
         }
-        if (Clock::now() - last_frame > std::chrono::seconds(2)) boxes.clear_if_visible();
+        if (Clock::now() - last_frame > std::chrono::seconds(2)) {
+            boxes.clear_if_visible();
+            events.set_presence(false);
+        }
         if (Clock::now() - last_frame > std::chrono::seconds(15))
-            throw std::runtime_error("No VDO frames for 15 seconds; restart after checking camera video");
+            throw std::runtime_error("No VDO frames for 15 seconds; check camera video");
         pollfd descriptor{fd, POLLIN, 0};
         const int ready = poll(&descriptor, 1, 1000);
         if (!running) break;
@@ -263,13 +313,10 @@ int run(const facelab::Config& config) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("VDO poll failed: ") + std::strerror(errno));
         }
-        if (ready == 0) {
-            continue;
-        }
+        if (ready == 0) continue;
         if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))
             throw std::runtime_error("VDO stream descriptor stopped or failed");
         if (!(descriptor.revents & POLLIN)) continue;
-
         VdoBuffer* raw_buffer = vdo_stream_get_buffer(stream.get(), error.out());
         if (!raw_buffer && error.no_data()) { error.clear(); continue; }
         if (!raw_buffer) throw std::runtime_error("Cannot obtain VDO frame: " + error.message());
@@ -279,28 +326,37 @@ int run(const facelab::Config& config) {
             const std::size_t required = (static_cast<std::size_t>(height) - 1u) * pitch + width * 3u;
             VdoFrame* metadata = vdo_buffer_get_frame(frame.get());
             if (!pixels || !vdo_buffer_is_contiguous(frame.get()) ||
-                vdo_buffer_get_capacity(frame.get()) < required || !metadata ||
-                vdo_frame_get_size(metadata) < required)
+                vdo_buffer_get_capacity(frame.get()) < required || !metadata || vdo_frame_get_size(metadata) < required)
                 throw std::runtime_error("Incomplete or non-contiguous RGB frame");
             const cv::Mat rgb(static_cast<int>(height), static_cast<int>(width), CV_8UC3, pixels, pitch);
             cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
-            // Inference must not retain a buffer owned by the camera video service.
             if (!frame.release()) throw std::runtime_error("Failed returning VDO frame");
         }
         const auto begin = Clock::now();
+        const auto options = runtime.settings();
+        detector->setScoreThreshold(options.at("detection_threshold").get<float>());
+        cv::resize(bgr, detection_image, detector_size, 0, 0, cv::INTER_AREA);
         cv::Mat detections;
-        detector->detect(bgr, detections);
+        detector->detect(detection_image, detections);
         std::vector<Observation> observations;
         if (!detections.empty()) {
             if (detections.type() != CV_32FC1 || detections.cols != 15)
                 throw std::runtime_error("Unexpected YuNet output shape");
-            observations.reserve(static_cast<std::size_t>(detections.rows));
+            // Map boxes and all five landmarks independently with the actual
+            // X/Y resize ratios. SFace alignment uses the original 720p image.
+            const float sx = static_cast<float>(width) / detector_size.width;
+            const float sy = static_cast<float>(height) / detector_size.height;
             for (int row = 0; row < detections.rows; ++row) {
-                const float* values = detections.ptr<float>(row);
+                auto* p = detections.ptr<float>(row);
+                if (!cv::checkRange(detections.row(row), true, nullptr)) continue;
+                p[0] *= sx; p[2] *= sx; p[1] *= sy; p[3] *= sy;
+                for (int point = 4; point < 14; point += 2) { p[point] *= sx; p[point + 1] *= sy; }
                 facelab::NormalizedBox box{};
-                if (!std::isfinite(values[14]) || values[14] < config.score ||
-                    !facelab::normalize_box(values[0], values[1], values[2], values[3],
-                                           static_cast<int>(width), static_cast<int>(height), box)) continue;
+                if (p[14] < options.at("detection_threshold").get<float>() ||
+                    !facelab::normalize_box(p[0], p[1], p[2], p[3], width, height, box)) continue;
+                // Prevent unbounded/overflowing rectangle arithmetic from a
+                // malformed model result before constructing OpenCV crop ROIs.
+                if (std::abs(p[0]) > width * 2 || std::abs(p[1]) > height * 2 || p[2] > width * 2 || p[3] > height * 2) continue;
                 observations.push_back(Observation{box, row, false, {}});
             }
         }
@@ -308,41 +364,43 @@ int run(const facelab::Config& config) {
             return (a.box.right - a.box.left) * (a.box.bottom - a.box.top) >
                    (b.box.right - b.box.left) * (b.box.bottom - b.box.top);
         });
-        const auto total_detected = observations.size();
         if (observations.size() > kMaxVisibleFaces) observations.resize(kMaxVisibleFaces);
-        const bool enrolled = gallery && gallery->enrolled();
-        if (enrolled) {
-            const auto count = std::min(observations.size(), static_cast<std::size_t>(config.max_faces));
-            for (std::size_t i = 0; i < count && running; ++i) {
-                auto& face = observations[i];
-                face.identity = gallery->recognize(bgr, detections.row(face.row));
-                face.evaluated = true;
+        std::vector<face_lab::FaceSample> samples;
+        std::size_t evaluated = 0;
+        for (const auto& face : observations) {
+            auto sample = measure_face(bgr, detections.row(face.row), face.box, options);
+            if (sample.quality_reasons.empty()) {
+                if (!recognizer) sample.quality_reasons.push_back("recognition_disabled");
+                else if (evaluated >= static_cast<std::size_t>(config.max_faces)) sample.quality_reasons.push_back("processing_limit");
+                else {
+                    sample.embedding = recognizer->extract(bgr, detections.row(face.row));
+                    if (sample.embedding.empty()) sample.quality_reasons.push_back("alignment_failed");
+                    ++evaluated;
+                }
             }
+            samples.push_back(std::move(sample));
         }
         if (!running) break;
-        boxes.draw(observations);
+        auto preview = jpeg_bytes(bgr, 75);
+        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, elapsed);
+        boxes.draw(visible);
         const auto now = Clock::now();
-        // These watchdogs measure waiting for video, excluding CPU inference time.
         last_frame = now;
-        inference_ms += std::chrono::duration<double, std::milli>(now - begin).count();
+        total_ms += std::chrono::duration<double, std::milli>(now - begin).count();
         ++processed;
-        const auto identities = identity_summary(observations, enrolled);
-        if (now - last_identity >= std::chrono::seconds(1) &&
-            (identities != previous_identities || now - last_identity >= std::chrono::seconds(5))) {
-            syslog(LOG_INFO, "faces=%zu displayed=%zu; %s", total_detected, observations.size(), identities.c_str());
-            previous_identities = identities;
-            last_identity = now;
-        }
         const double seconds = std::chrono::duration<double>(now - last_report).count();
-        if (seconds >= 5.0) {
-            syslog(LOG_INFO, "CPU performance: %.2f processed_fps, %.1f ms mean inference/overlay, frames=%zu",
-                   processed / seconds, inference_ms / processed, processed);
-            processed = 0;
-            inference_ms = 0.0;
-            last_report = now;
+        if (seconds >= 5) {
+            syslog(LOG_INFO, "CPU %.2f processed_fps, %.1f ms mean frame, faces=%zu, identity_checks=%zu; details in app GUI",
+                processed / seconds, total_ms / processed, visible.size(), evaluated);
+            processed = 0; total_ms = 0; last_report = now;
         }
     }
-    syslog(LOG_INFO, "Stopping; clearing face boxes and releasing video stream");
+    runtime.set_running(false);
+    api.stop();
+    events.stop();
+    runtime.flush();
+    syslog(LOG_INFO, "Stopped; private gallery and bounded history saved");
     return EXIT_SUCCESS;
 }
 } // namespace

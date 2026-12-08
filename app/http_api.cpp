@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Itamar Shalev
+#include "http_api.hpp"
+
+#include <fcgiapp.h>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <syslog.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+
+namespace face_lab {
+namespace {
+
+constexpr std::size_t kBodyLimit = 64 * 1024;
+constexpr std::size_t kGalleryImportLimit = 64 * 1024 * 1024;
+constexpr std::size_t kResponseLimit = 80 * 1024 * 1024;
+constexpr std::size_t kQueryLimit = 4096;
+constexpr std::array<std::string_view, 5> kGetOperations = {
+    "state", "frame", "capture", "portrait", "gallery_export"};
+constexpr std::array<std::string_view, 9> kPostOperations = {
+    "enroll", "person_update", "person_delete", "capture_delete", "captures_clear",
+    "settings", "events_clear", "integration_test", "gallery_import"};
+
+HttpResponse failure(int status, const char* message) {
+    HttpResponse response;
+    response.status = status;
+    // All messages passed here are fixed strings, never request-derived values.
+    response.body = std::string("{\"ok\":false,\"error\":\"http_request_failed\",\"message\":\"") +
+                    message + "\"}";
+    if (status == 405) response.headers.emplace("Allow", "GET, POST");
+    return response;
+}
+
+std::string lower_ascii(std::string value) {
+    for (auto& c : value) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return value;
+}
+
+bool ascii_alphanumeric(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+std::string trim_ascii(std::string value) {
+    const auto begin = value.find_first_not_of(" \t");
+    if (begin == std::string::npos) return {};
+    return value.substr(begin, value.find_last_not_of(" \t") - begin + 1);
+}
+
+bool bounded_param(FCGX_Request& request, const char* name, std::size_t limit,
+                   std::string& result) {
+    const char* raw = FCGX_GetParam(name, request.envp);
+    if (!raw) {
+        result.clear();
+        return true;
+    }
+    const std::size_t length = ::strnlen(raw, limit + 1);
+    if (length > limit) return false;
+    result.assign(raw, length);
+    return true;
+}
+
+int hex_digit(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+bool decode_query_component(std::string_view value, std::string& decoded) {
+    decoded.clear();
+    decoded.reserve(value.size());
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c == '%') {
+            if (i + 2 >= value.size()) return false;
+            const int high = hex_digit(value[i + 1]);
+            const int low = hex_digit(value[i + 2]);
+            if (high < 0 || low < 0) return false;
+            c = static_cast<unsigned char>(high * 16 + low);
+            i += 2;
+        } else if (c == '+') {
+            c = ' ';
+        }
+        if (c < 0x20 || c == 0x7f) return false;
+        decoded.push_back(static_cast<char>(c));
+    }
+    return true;
+}
+
+bool parse_query(const std::string& raw, HttpRequest& request) {
+    if (raw.empty() || raw.size() > kQueryLimit) return false;
+    std::size_t start = 0;
+    while (start < raw.size()) {
+        const auto end = raw.find('&', start);
+        const auto part = std::string_view(raw).substr(
+            start, end == std::string::npos ? raw.size() - start : end - start);
+        const auto equals = part.find('=');
+        if (equals == std::string_view::npos) return false;
+        std::string key, value;
+        if (!decode_query_component(part.substr(0, equals), key) ||
+            !decode_query_component(part.substr(equals + 1), value)) return false;
+        if ((key != "op" && key != "seq" && key != "id") || value.size() > 1024)
+            return false;
+        if (!request.query.emplace(std::move(key), std::move(value)).second)
+            return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+        if (start == raw.size()) return false;
+    }
+    const auto op = request.query.find("op");
+    if (op == request.query.end() || op->second.empty()) return false;
+    request.op = op->second;
+    return true;
+}
+
+template<std::size_t N>
+bool contains(const std::array<std::string_view, N>& values, const std::string& value) {
+    return std::find(values.begin(), values.end(), value) != values.end();
+}
+
+bool parse_size(const std::string& raw, std::size_t limit, std::size_t& result) {
+    if (raw.empty()) return false;
+    result = 0;
+    for (const unsigned char c : raw) {
+        if (c < '0' || c > '9') return false;
+        const std::size_t digit = c - '0';
+        if (result > limit / 10 || (result == limit / 10 && digit > limit % 10))
+            return false;
+        result = result * 10 + digit;
+    }
+    return true;
+}
+
+struct Authority {
+    std::string host;
+    unsigned int port = 0;
+};
+
+bool parse_authority(const std::string& raw, unsigned int default_port,
+                     Authority& result) {
+    if (raw.empty() || raw.size() > 512) return false;
+    std::string port;
+    if (raw.front() == '[') {
+        const auto bracket = raw.find(']');
+        if (bracket == std::string::npos || bracket == 1) return false;
+        // Normalize equivalent IPv6 forms; zone identifiers and user
+        // information are deliberately unsupported in browser origins.
+        const auto literal = raw.substr(1, bracket - 1);
+        in6_addr address{};
+        char normalized[INET6_ADDRSTRLEN]{};
+        if (::inet_pton(AF_INET6, literal.c_str(), &address) != 1 ||
+            !::inet_ntop(AF_INET6, &address, normalized, sizeof(normalized))) return false;
+        result.host = std::string("[") + normalized + "]";
+        if (bracket + 1 < raw.size()) {
+            if (raw[bracket + 1] != ':') return false;
+            port = raw.substr(bracket + 2);
+            if (port.empty()) return false;
+        }
+    } else {
+        const auto colon = raw.find(':');
+        result.host = lower_ascii(raw.substr(0, colon));
+        if (result.host.empty()) return false;
+        for (const unsigned char c : result.host) {
+            if (!(ascii_alphanumeric(c) || c == '.' || c == '-' || c == '_')) return false;
+        }
+        if (colon != std::string::npos) {
+            port = raw.substr(colon + 1);
+            if (port.empty()) return false;
+        }
+    }
+    if (port.empty()) {
+        result.port = default_port;
+        return true;
+    }
+    std::size_t number = 0;
+    if (!parse_size(port, 65535, number) || number == 0) return false;
+    result.port = static_cast<unsigned int>(number);
+    return true;
+}
+
+bool same_origin(FCGX_Request& request, const std::string& origin) {
+    const auto separator = origin.find("://");
+    if (separator == std::string::npos) return false;
+    const std::string origin_scheme = lower_ascii(origin.substr(0, separator));
+    if (origin_scheme != "http" && origin_scheme != "https") return false;
+    Authority origin_authority;
+    if (!parse_authority(origin.substr(separator + 3), origin_scheme == "https" ? 443 : 80,
+                         origin_authority)) return false;
+
+    std::string https, scheme, server_port, host;
+    if (!bounded_param(request, "HTTPS", 16, https) ||
+        !bounded_param(request, "REQUEST_SCHEME", 16, scheme) ||
+        !bounded_param(request, "SERVER_PORT", 6, server_port) ||
+        !bounded_param(request, "HTTP_HOST", 512, host)) return false;
+    if (host.empty() && !bounded_param(request, "SERVER_NAME", 512, host)) return false;
+    https = lower_ascii(https);
+    scheme = lower_ascii(scheme);
+    if (https == "on" || https == "1") scheme = "https";
+    else if (scheme != "http" && scheme != "https")
+        scheme = server_port == "443" ? "https" : "http";
+    if (scheme != origin_scheme) return false;
+
+    Authority request_authority;
+    return parse_authority(host, scheme == "https" ? 443 : 80, request_authority) &&
+           origin_authority.host == request_authority.host &&
+           origin_authority.port == request_authority.port;
+}
+
+bool json_content_type(const std::string& value) {
+    const auto delimiter = value.find(';');
+    return lower_ascii(trim_ascii(value.substr(0, delimiter))) == "application/json";
+}
+
+std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& input,
+                                           std::size_t& length) {
+    length = 0;
+    std::string query;
+    if (!bounded_param(request, "REQUEST_METHOD", 16, input.method) ||
+        !bounded_param(request, "QUERY_STRING", kQueryLimit, query))
+        return failure(400, "Invalid request metadata");
+    if (input.method != "GET" && input.method != "POST")
+        return failure(405, "Only GET and POST are supported");
+    if (!parse_query(query, input)) return failure(400, "Invalid or duplicated query parameters");
+
+    const bool get_operation = contains(kGetOperations, input.op);
+    const bool post_operation = contains(kPostOperations, input.op);
+    if (!get_operation && !post_operation) return failure(404, "Unknown API operation");
+    if ((input.method == "GET" && !get_operation) ||
+        (input.method == "POST" && !post_operation))
+        return failure(405, "The operation does not support this method");
+
+    std::string origin, fetch_site;
+    if (!bounded_param(request, "HTTP_ORIGIN", 1024, origin) ||
+        !bounded_param(request, "HTTP_SEC_FETCH_SITE", 32, fetch_site))
+        return failure(403, "Invalid request origin");
+    if (!origin.empty() && !same_origin(request, origin))
+        return failure(403, "Cross-origin requests are not allowed");
+    if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none")
+        return failure(403, "Cross-origin requests are not allowed");
+
+    std::string content_length;
+    if (!bounded_param(request, "CONTENT_LENGTH", 24, content_length))
+        return failure(413, "Request body exceeds the permitted size");
+    if (input.method == "POST") {
+        std::string media_type, marker;
+        if (!bounded_param(request, "CONTENT_TYPE", 128, media_type) ||
+            !json_content_type(media_type))
+            return failure(415, "Content-Type must be application/json");
+        if (!bounded_param(request, "HTTP_X_FACELAB_REQUEST", 8, marker) || marker != "1")
+            return failure(403, "X-FaceLab-Request header is required");
+        if (content_length.empty()) return failure(411, "Content-Length is required");
+
+        const auto limit = input.op == "gallery_import" ? kGalleryImportLimit : kBodyLimit;
+        if (!parse_size(content_length, limit, length))
+            return failure(413, "Request body exceeds the permitted size or has invalid length");
+        if (length == 0) return failure(400, "A JSON request body is required");
+    } else if (!content_length.empty() && content_length != "0") {
+        return failure(400, "GET requests must not have a body");
+    }
+
+    return std::nullopt;
+}
+
+HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler) {
+    HttpRequest input;
+    std::size_t length = 0;
+    if (auto error = prepare_request(request, input, length)) return std::move(*error);
+    if (length > 0) {
+        input.body.resize(length);
+        const int received = FCGX_GetStr(input.body.data(), static_cast<int>(length), request.in);
+        if (received < 0 || static_cast<std::size_t>(received) != length)
+            return failure(400, "Incomplete request body");
+    }
+    try {
+        return handler(input);
+    } catch (const std::exception&) {
+        syslog(LOG_ERR, "HTTP request handler failed");
+        return failure(500, "The operation could not be completed");
+    } catch (...) {
+        syslog(LOG_ERR, "HTTP request handler failed with an unknown exception");
+        return failure(500, "The operation could not be completed");
+    }
+}
+
+bool header_value_valid(const std::string& value, std::size_t limit) {
+    if (value.empty() || value.size() > limit) return false;
+    return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return c >= 0x20 && c != 0x7f;
+    });
+}
+
+bool response_valid(const HttpResponse& response) {
+    if (response.status < 200 || response.status > 599 || response.body.size() > kResponseLimit ||
+        !header_value_valid(response.content_type, 128) || response.headers.size() > 16)
+        return false;
+    std::set<std::string> seen;
+    for (const auto& item : response.headers) {
+        if (item.first.empty() || item.first.size() > 64 || !header_value_valid(item.second, 1024))
+            return false;
+        for (const unsigned char c : item.first) {
+            if (!(ascii_alphanumeric(c) || std::strchr("!#$%&'*+-.^_`|~", c))) return false;
+        }
+        const auto name = lower_ascii(item.first);
+        if (!seen.insert(name).second || name.rfind("access-control-", 0) == 0 ||
+            name == "content-length" || name == "content-type" || name == "cache-control" ||
+            name == "pragma" || name == "content-security-policy" ||
+            name == "x-content-type-options" || name == "x-frame-options" ||
+            name == "cross-origin-resource-policy" || name == "referrer-policy" ||
+            name == "status" || name == "connection" || name == "transfer-encoding") return false;
+    }
+    return true;
+}
+
+const char* reason_phrase(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 410: return "Gone";
+        case 411: return "Length Required";
+        case 413: return "Content Too Large";
+        case 415: return "Unsupported Media Type";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        default: return "Response";
+    }
+}
+
+bool write_bytes(FCGX_Stream* stream, const std::string& bytes) {
+    std::size_t position = 0;
+    while (position < bytes.size()) {
+        const auto chunk = std::min<std::size_t>(bytes.size() - position, 65536);
+        const int written = FCGX_PutStr(bytes.data() + position, static_cast<int>(chunk), stream);
+        if (written <= 0) return false;
+        position += static_cast<std::size_t>(written);
+    }
+    return true;
+}
+
+void respond(FCGX_Request& request, HttpResponse response) {
+    if (!response_valid(response)) {
+        syslog(LOG_ERR, "HTTP handler returned an invalid response");
+        response = failure(500, "The operation returned an invalid response");
+    }
+    std::string headers = "Status: " + std::to_string(response.status) + " " +
+                          reason_phrase(response.status) + "\r\n";
+    headers += "Content-Type: " + response.content_type + "\r\n";
+    headers += "Content-Length: " + std::to_string(response.body.size()) + "\r\n";
+    headers += "Cache-Control: no-store, max-age=0\r\n"
+               "Pragma: no-cache\r\n"
+               "X-Content-Type-Options: nosniff\r\n"
+               "X-Frame-Options: SAMEORIGIN\r\n"
+               "Cross-Origin-Resource-Policy: same-origin\r\n"
+               "Referrer-Policy: no-referrer\r\n"
+               "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n";
+    for (const auto& item : response.headers)
+        headers += item.first + ": " + item.second + "\r\n";
+    headers += "\r\n";
+    if (write_bytes(request.out, headers)) write_bytes(request.out, response.body);
+}
+
+}  // namespace
+
+struct HttpApi::Impl {
+    explicit Impl(Handler function) : handler(std::move(function)) {}
+
+    Handler handler;
+    std::atomic<bool> active{false};
+    std::atomic<bool> stopping{false};
+    int listener = -1;
+    std::string socket_path;
+    std::thread worker;
+
+    void serve() noexcept {
+        FCGX_Request request{};
+        if (FCGX_InitRequest(&request, listener, FCGI_FAIL_ACCEPT_ON_INTR) != 0) {
+            syslog(LOG_ERR, "Cannot initialize the FastCGI request");
+            active = false;
+            return;
+        }
+        while (!stopping.load()) {
+            const int result = FCGX_Accept_r(&request);
+            if (result != 0) {
+                if (!stopping.load() && result == -EINTR) continue;
+                if (!stopping.load()) syslog(LOG_ERR, "FastCGI accept stopped unexpectedly");
+                break;
+            }
+            if (stopping.load()) {
+                FCGX_Finish_r(&request);
+                break;
+            }
+            try {
+                respond(request, process(request, handler));
+            } catch (...) {
+                // Covers allocation failure and transport helpers as well as
+                // the application's handler. Never expose request data in logs.
+                syslog(LOG_ERR, "FastCGI request could not be processed");
+            }
+            FCGX_Finish_r(&request);
+        }
+        FCGX_Free(&request, 1);
+        active = false;
+    }
+
+    void cleanup_socket() noexcept {
+        if (listener >= 0) {
+            ::close(listener);
+            listener = -1;
+            if (!socket_path.empty()) ::unlink(socket_path.c_str());
+        }
+        socket_path.clear();
+    }
+};
+
+HttpApi::HttpApi(Handler handler) : impl_(std::make_unique<Impl>(std::move(handler))) {}
+HttpApi::~HttpApi() { stop(); }
+
+bool HttpApi::start(std::string& error) {
+    error.clear();
+    if (impl_->worker.joinable() || impl_->active.load()) {
+        error = "The HTTP API is already started";
+        return false;
+    }
+    if (!impl_->handler) {
+        error = "The HTTP API requires a request handler";
+        return false;
+    }
+    const char* socket = std::getenv("FCGI_SOCKET_NAME");
+    if (!socket || socket[0] != '/' || std::strchr(socket, ':') ||
+        ::strnlen(socket, sizeof(sockaddr_un::sun_path)) >= sizeof(sockaddr_un::sun_path)) {
+        error = "AXIS did not provide a valid FCGI_SOCKET_NAME Unix socket";
+        return false;
+    }
+    impl_->socket_path = socket;
+    struct stat prior{};
+    const int inspected = ::lstat(socket, &prior);
+    if (inspected == 0 && (!S_ISSOCK(prior.st_mode) || prior.st_uid != ::geteuid())) {
+        error = "The FastCGI socket path is not an application-owned socket";
+        impl_->socket_path.clear();
+        return false;
+    }
+    if (inspected != 0 && errno != ENOENT) {
+        error = "Cannot inspect the FastCGI socket path";
+        impl_->socket_path.clear();
+        return false;
+    }
+    if (FCGX_Init() != 0) {
+        error = "Cannot initialize FastCGI";
+        impl_->socket_path.clear();
+        return false;
+    }
+    impl_->listener = FCGX_OpenSocket(socket, 16);
+    if (impl_->listener < 0) {
+        error = "Cannot create the FastCGI socket";
+        impl_->socket_path.clear();
+        return false;
+    }
+    // AXIS Apache connects as another account. The SDK example grants mode
+    // 0777; a Unix socket only requires read/write permissions (0666). The
+    // platform-supplied path and HTTP admin rule remain the access boundary.
+    if (::chmod(socket, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) != 0) {
+        error = "Cannot grant the camera web server access to the FastCGI socket";
+        impl_->cleanup_socket();
+        return false;
+    }
+    // Linux inherits these limits on accepted Unix sockets. This bounds a
+    // partial body/header or blocked client write without using private libfcgi
+    // request internals. Socket shutdown wakes an idle accept during stop().
+    timeval timeout{};
+    timeout.tv_sec = 3;
+    if (::setsockopt(impl_->listener, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        ::setsockopt(impl_->listener, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+        error = "Cannot configure bounded FastCGI socket I/O";
+        impl_->cleanup_socket();
+        return false;
+    }
+    impl_->stopping = false;
+    impl_->active = true;
+    try {
+        impl_->worker = std::thread([this] { impl_->serve(); });
+    } catch (...) {
+        impl_->active = false;
+        error = "Cannot start the HTTP API worker";
+        impl_->cleanup_socket();
+        return false;
+    }
+    return true;
+}
+
+void HttpApi::stop() noexcept {
+    impl_->stopping = true;
+    if (impl_->listener >= 0) ::shutdown(impl_->listener, SHUT_RDWR);
+    if (impl_->worker.joinable()) impl_->worker.join();
+    impl_->active = false;
+    impl_->cleanup_socket();
+}
+
+bool HttpApi::running() const noexcept { return impl_->active.load(); }
+
+}  // namespace face_lab
