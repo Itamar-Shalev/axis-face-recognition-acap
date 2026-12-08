@@ -48,6 +48,21 @@ def receive_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
+def receive_response(connection: socket.socket) -> bytes:
+    output = bytearray()
+    while True:
+        version, kind, request_id, size, padding, _ = struct.unpack(
+            "!BBHHBB", receive_exact(connection, 8))
+        assert version == 1 and request_id == 1
+        content = receive_exact(connection, size)
+        if padding:
+            receive_exact(connection, padding)
+        if kind == 6:
+            output.extend(content)
+        elif kind == 3:
+            return bytes(output)
+
+
 class Fixture:
     def __init__(self, executable: str, path: Path):
         self.path = path
@@ -62,12 +77,11 @@ class Fixture:
             assert self.process.stderr is not None
             raise AssertionError(self.process.stderr.read())
 
-    def connect(self, values: dict[str, str]) -> socket.socket:
+    def connect(self, values: dict[str, str], keep_connection: bool = False) -> socket.socket:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.settimeout(8)
         connection.connect(str(self.path))
-        # FCGI_RESPONDER, close connection after response.
-        connection.sendall(record(1, struct.pack("!HB5x", 1, 0)))
+        connection.sendall(record(1, struct.pack("!HB5x", 1, int(keep_connection))))
         parameters = encode_params(values)
         for start in range(0, len(parameters), 60000):
             connection.sendall(record(4, parameters[start : start + 60000]))
@@ -102,19 +116,8 @@ class Fixture:
             except BrokenPipeError:
                 # The adapter can reject metadata before a body is transmitted.
                 pass
-            output = bytearray()
-            while True:
-                version, kind, request_id, size, padding, _ = struct.unpack(
-                    "!BBHHBB", receive_exact(connection, 8))
-                assert version == 1 and request_id == 1
-                content = receive_exact(connection, size)
-                if padding:
-                    receive_exact(connection, padding)
-                if kind == 6:
-                    output.extend(content)
-                elif kind == 3:
-                    break
-        raw_headers, response_body = bytes(output).split(b"\r\n\r\n", 1)
+            output = receive_response(connection)
+        raw_headers, response_body = output.split(b"\r\n\r\n", 1)
         headers: dict[str, str] = {}
         for line in raw_headers.decode("ascii").split("\r\n"):
             key, value = line.split(":", 1)
@@ -220,6 +223,44 @@ def run(executable: str) -> None:
             passed += 1
         finally:
             partial.close()
+            fixture.abort()
+
+        # The connection must be cancellable before FCGX_Accept_r returns: a
+        # peer may stop partway through FCGI_PARAMS, or send no header at all.
+        for phase in ["before_header", "partial_params"]:
+            fixture = Fixture(executable, path)
+            partial = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            partial.settimeout(8)
+            partial.connect(str(path))
+            if phase == "partial_params":
+                partial.sendall(record(1, struct.pack("!HB5x", 1, 0)))
+                partial.sendall(record(4, b"x" * 100)[:11])
+            try:
+                time.sleep(0.05)
+                assert fixture.stop() < 1500, f"Shutdown must cancel {phase} without a metadata timeout"
+                passed += 1
+            finally:
+                partial.close()
+                fixture.abort()
+
+        # Keep-alive must preserve cancellation ownership across requests and
+        # while waiting for the next request on the already accepted socket.
+        fixture = Fixture(executable, path)
+        values = {"REQUEST_METHOD": "GET", "QUERY_STRING": "op=state", "CONTENT_LENGTH": "0"}
+        persistent = fixture.connect(values, keep_connection=True)
+        try:
+            persistent.sendall(record(5))
+            assert receive_response(persistent).startswith(b"Status: 200 OK\r\n")
+            persistent.sendall(record(1, struct.pack("!HB5x", 1, 1)))
+            persistent.sendall(record(4, encode_params(values)))
+            persistent.sendall(record(4))
+            persistent.sendall(record(5))
+            assert receive_response(persistent).startswith(b"Status: 200 OK\r\n")
+            passed += 1
+            assert fixture.stop() < 1500, "An idle persistent connection must remain cancellable"
+            passed += 1
+        finally:
+            persistent.close()
             fixture.abort()
 
         # A stale regular file cannot be removed by libfcgi's socket creation.
