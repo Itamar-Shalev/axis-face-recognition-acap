@@ -94,6 +94,48 @@ class EnrollmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 enroll.image_paths([temporary])
 
+    def test_large_portrait_detection_is_bounded_and_preserves_aspect(self):
+        # An odd width makes resize rounding relevant to the coordinate mapping.
+        reference_size = enroll.bounded_image_size(1001, 1600, enroll.MAX_REFERENCE_EDGE)
+        detection_size = enroll.bounded_image_size(*reference_size, enroll.MAX_DETECTION_EDGE)
+        self.assertEqual(reference_size, (1001, 1600))
+        self.assertEqual(detection_size, (400, 640))
+        self.assertLessEqual(abs(detection_size[0] - 1001 * 640 / 1600), 0.5)
+
+    def test_detection_does_not_upscale_small_images(self):
+        for size in ((320, 180), (180, 320), (640, 360), (1, 1)):
+            with self.subTest(size=size):
+                self.assertEqual(enroll.bounded_image_size(*size, enroll.MAX_DETECTION_EDGE), size)
+
+    def test_landscape_and_narrow_detection_sizes(self):
+        self.assertEqual(enroll.bounded_image_size(1600, 900, enroll.MAX_DETECTION_EDGE),
+                         (640, 360))
+        self.assertEqual(enroll.bounded_image_size(1, 1600, enroll.MAX_DETECTION_EDGE),
+                         (1, 640))
+
+    def test_detection_mapping_preserves_box_landmarks_confidence_and_input(self):
+        # Synthetic YuNet row: box, five landmark pairs, then confidence.
+        face = [40.0, 80.0, 200.0, 320.0,
+                80.0, 160.0, 160.0, 160.0, 120.0, 240.0,
+                80.0, 320.0, 160.0, 320.0, 0.95]
+        original = face.copy()
+        mapped = enroll.map_detection_to_reference(face, (400, 640), (1001, 1600))
+        expected = [100.1, 200.0, 500.5, 800.0,
+                    200.2, 400.0, 400.4, 400.0, 300.3, 600.0,
+                    200.2, 800.0, 400.4, 800.0, 0.95]
+        for actual, wanted in zip(mapped, expected):
+            self.assertAlmostEqual(actual, wanted)
+        self.assertEqual(mapped[-1], face[-1])
+        self.assertEqual(face, original)
+        self.assertIsNot(mapped, face)
+
+    def test_detection_mapping_without_resize_preserves_all_values(self):
+        face = [10.0, 20.0, 50.0, 60.0,
+                20.0, 30.0, 40.0, 30.0, 30.0, 40.0,
+                20.0, 50.0, 40.0, 50.0, 0.91]
+        self.assertEqual(enroll.map_detection_to_reference(face, (320, 240), (320, 240)),
+                         face)
+
     def test_native_opencv_json_reader_accepts_enrollment(self):
         try:
             import cv2
