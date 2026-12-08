@@ -99,6 +99,12 @@ normalized embeddings and display names, not copies of your reference photos.
 Run the same command with another name and image folder to add another person.
 Use `--replace` to replace a named person's existing reference templates.
 
+Enrollment detects faces on an aspect-preserving image with a longest edge of
+at most 640 pixels. It maps the detected box and landmarks back to a larger
+image for SFace alignment. This handles close-up reference photos without
+lowering the detection threshold; every photo must still contain exactly one
+detected face. See [Windows setup](docs/SETUP_WINDOWS.md#5-enroll-yourself).
+
 ### Upload the gallery
 
 In the camera, enable SSH access for the Developer Mode application account
