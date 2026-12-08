@@ -104,6 +104,25 @@ These commands call the environment's Python directly, so PowerShell activation
 policy changes are unnecessary. The script creates `private/gallery.json` only
 after all references validate.
 
+### Close-up reference photographs
+
+Use the current `scripts/enroll.py`. It detects faces on an aspect-preserving
+copy with a longest edge of at most 640 pixels, then maps the box and all five
+landmarks back to the alignment image (at most 1600 pixels on its longest edge).
+The original photographs are not modified. The detected face must still be at
+least 50 pixels on its smaller side in the detection image.
+
+Earlier versions detected directly on the larger image and could report zero
+faces even in a clear close-up. YuNet's upstream documentation describes a
+limited range of face sizes relative to its input image; a larger input is not
+always better for this model. See the [official YuNet model notes](https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/README.md).
+
+If you downloaded a repository ZIP before this fix, replace just
+`scripts/enroll.py` with the current version and rerun the enrollment command.
+The existing virtual environment, downloaded models and camera EAP can be used.
+If all references pass, the final output starts with `Saved` and reports the
+template and person counts. A failure leaves any existing gallery unchanged.
+
 For another consenting participant, use a separate folder and display name:
 
 ```powershell
@@ -163,6 +182,7 @@ yourself and an unregistered person before drawing conclusions about accuracy.
 | Docker command or engine missing | Start Docker Desktop and confirm `docker version` shows Server |
 | App installation rejected | Developer Mode, exact vendor ID, OS 13.0.114, and current manifest schema |
 | Model size/hash error | Remove only the failed cached public model and retry its download |
+| Enrollment reports zero faces in a clear close-up | Use the current `scripts/enroll.py` with the 640-pixel detection input; confirm the exact filename and error if it still fails |
 | No boxes | App log, video input, image rotation, permissions, and sufficiently visible faces |
 | No recognition | Gallery upload path, enrolled people count, and app restart |
 | Face always Unknown | Reference quality, image size, lighting, viewpoint, and score logs |

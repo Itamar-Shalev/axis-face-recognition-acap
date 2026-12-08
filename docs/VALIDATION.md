@@ -4,7 +4,7 @@ This document separates implemented source from validated execution.
 
 | Layer | Status |
 | --- | --- |
-| Python syntax and portable enrollment/build tests | Passed: 16 tests, including OpenCV JSON interoperability |
+| Python syntax and portable enrollment/build tests | Passed: 21 tests, including OpenCV JSON interoperability and enrollment geometry |
 | Portable C++ configuration, geometry and identity-decision tests | Both suites compiled with warnings as errors and passed |
 | Model file size and SHA-256 verification | Both public model files verified locally |
 | OpenCV JSON gallery interoperability | Checked using OpenCV 4.14 |
@@ -29,6 +29,32 @@ executes; it is not a face-recognition accuracy evaluation.
 Observed host smoke-test output: one detected face, a 128-component embedding,
 cosine similarity 1.0 against the same reference, and no detections in a blank
 image. Self-matching checks pipeline consistency only.
+
+## Close-up enrollment regression: 2026-12-09
+
+The previous enrollment script was reproduced on three user-supplied close-up
+portrait copies using OpenCV 4.14.0 and the pinned models. Detecting on images
+with a longest edge of 1600 pixels produced zero accepted faces in all three
+cases at the default 0.9 detection threshold. At a longest edge of 640 pixels,
+each copy produced exactly one accepted detection at the same threshold.
+
+The revised script uses a separate bounded detection image and maps its box and
+all five landmarks to the larger reference image for SFace alignment. A full
+host-side enrollment run then validated all three references and saved a
+schema-valid gallery with three 128-component templates. The temporary gallery
+was removed after verification. The source images and biometric templates were
+not added to the repository.
+
+Five synthetic geometry tests cover bounding portrait/landscape inputs, no
+upscaling, coordinate rounding, all box/landmark fields, confidence preservation
+and non-mutation of the input detection. The complete Python suite passed.
+
+This verifies the revised computer-side enrollment path on the supplied copies.
+It does not establish recognition accuracy, Windows execution of the revision,
+or successful gallery upload and named recognition on the camera. The installed
+0.1.0 EAP and gallery schema are unchanged. The 50-pixel minimum face size is
+measured on the smaller detection image, so enrollment should use clear
+portraits rather than small faces in wide scenes.
 
 ## First SDK build
 
