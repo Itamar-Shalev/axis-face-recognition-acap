@@ -7,6 +7,18 @@ click **Open**. The app uses the camera's administrator login. The relative path
 is `/local/face_recognition/index.html`; the same package works with the device's
 LAN address, hostname or permitted remote connection.
 
+Before upgrading from 0.1, keep a private backup of the `gallery.json` created by
+the previous enrollment workflow. Use **Apps → Add app** to update the existing
+**Face Recognition Lab** installation. **Do not uninstall first**: uninstalling
+can remove the application's private data.
+
+After the update, open **People** and verify the migrated names and reference
+template counts before registering anyone again. Legacy galleries contain
+templates without portrait images, so initials instead of a portrait are
+expected until you add a GUI reference. An absent portrait alone does not mean
+the original templates were lost. Add new captures to the existing person as
+described below; creating the same name again is rejected.
+
 The UI and inference run on the camera. No internet connection or external web
 assets are needed for the interface. An external endpoint is contacted only if
 you explicitly configure and enable an integration.
@@ -20,8 +32,11 @@ you explicitly configure and enable an integration.
 3. Open **Face captures**. Select a clear capture, or several captures showing
    modestly different angles of the **same person**. Only eligible captures can
    be registered. Selection is limited to 20 references per person.
-4. Choose **Register selected** (or **Register face** for one capture), enter a
-   unique display name and click **Save reference**.
+4. Choose **Register selected** (or **Register face** for one capture). Under
+   **Save as**, choose **A reference for an existing person** if the person is
+   already listed in **People**, including after a 0.1 upgrade, and select their
+   name. For someone not yet registered, choose **A new person** and enter a
+   unique **Person’s name**. Click **Save reference**.
 5. Return to **Live overview**. Once current comparisons pass the matching rules
    for the configured consecutive observations, the name appears with the score.
 6. Test a second person who is not enrolled, and test looking away or moving out

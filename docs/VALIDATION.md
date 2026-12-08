@@ -4,13 +4,50 @@ Implemented source: camera GUI, full-source alignment, quality gates, on-camera 
 
 - Host Python suite: 23 checks passed, including real localhost HTTP/TLS delivery.
 - Host runtime integration: 135 checks passed for enrollment, gallery backup/import and restart, FIFO/reference separation, validation, permissions and callback reentry passed.
-- FastCGI request policy: 134 checks passed. Actual FastCGI Unix-socket transport is covered separately in CI; the local editor sandbox cannot create that socket type.
+- FastCGI request policy: 134 checks passed. All 53 real FastCGI Unix-socket transport checks passed in CI, including stalled body, pre-header, partial-parameter and persistent-connection shutdown.
 - Browser tests with synthetic API fixtures passed live frame sequencing, enrollment, settings, backup import/export, responsive layout, errors, safe name rendering and keyboard interaction.
-- Native SDK package build: pending the version 0.2 workflow run.
+- Native SDK package build: passed in both the PR compilation check and the vendor-specific manual package build. The actual SDK 13 headers and aarch64 libraries compiled and linked the full app, including AXIS Event, curl and FastCGI.
 - Q1728 version 0.2 installation, on-camera GUI, native events, MQTT receiver and sustained performance: **not yet tested**.
 - Biometric error rates, liveness and DLPU acceleration: **not validated / not implemented**.
 
 The device acceptance steps are in [GUI_GUIDE.md](GUI_GUIDE.md). Do not reuse the older 0.1 detection benchmark as a 0.2 performance claim.
+
+## Verified 0.2.0 installation artifact
+
+The [PR validation run 48186873906](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48186873906)
+and [vendor-specific build 48186918310](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48186918310)
+passed for source commit `791c48440b4d35c19fcdc3fdc432ec90cfdf7a34`.
+The tested implementation was merged through [PR #1](https://github.com/Itamar-Shalev/axis-face-recognition-acap/pull/1).
+
+| Item | Verified result |
+| --- | --- |
+| Package | `Face_Recognition_Lab_0_2_0_aarch64.eap` |
+| Package bytes | 46,520,087 |
+| EAP SHA-256 | `10076f0714408bfecde678b44d3ede361d1fda69ba264a3c305fcce299ec3f10` |
+| SDK / target | ACAP Native SDK 13.0.0 / ELF64 AArch64 |
+| Vendor fields | Exact supplied signing-service vendor and vendor ID, checked in the packaged manifest |
+| Open / API | `settingPage: index.html`; administrator-only static directory and FastCGI `api.cgi` |
+| GUI files | All three packaged assets exactly match the published source |
+| Public models | YuNet and SFace SHA-256 values match the pinned model manifest |
+| Dependencies | OpenCV image codecs, model/dependency licenses and public CA bundle included |
+| Runtime data | No private gallery, captured/reference photographs or device credentials included |
+| Signature | Unsigned development package; official signing is a separate operation |
+
+The downloaded Actions ZIP matched its separately reported artifact digest before
+extraction. The EAP digest above was then checked against `SHA256SUMS`. Archive
+paths, library symlinks, binary architecture, manifest, models and assets were
+inspected without executing the camera binary. A future signed EAP will have a
+different checksum and must be recorded separately.
+
+The initial version 0.2 CI run exposed a shutdown hang during a stalled FastCGI
+request. The server now registers each accepted socket before parsing headers
+and cancels blocking I/O through an owned duplicate descriptor. The regression
+tests retain their original shutdown deadlines and passed against libfcgi.
+
+No camera execution, end-to-end broker receipt, measured recognition error rate
+or sustained device-performance result is inferred from these build and archive
+checks. The 0.1 gallery migration and GUI workflow require confirmation on the
+actual Q1728 after upgrading.
 
 ---
 
