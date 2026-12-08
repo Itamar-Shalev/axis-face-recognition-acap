@@ -20,7 +20,8 @@ you explicitly configure and enable an integration.
 3. Open **Face captures**. Select a clear capture, or several captures showing
    modestly different angles of the **same person**. Only eligible captures can
    be registered. Selection is limited to 20 references per person.
-4. Choose **Enroll**, enter a unique display name and save.
+4. Choose **Register selected** (or **Register face** for one capture), enter a
+   unique display name and click **Save reference**.
 5. Return to **Live overview**. Once current comparisons pass the matching rules
    for the configured consecutive observations, the name appears with the score.
 6. Test a second person who is not enrolled, and test looking away or moving out
@@ -99,7 +100,7 @@ last unflushed event records. Capture and gallery writes are atomic.
 ## Events and MQTT
 
 Enable the required outputs in **Settings**. For webhooks, set the HTTP(S) URL
-and optional bearer token; save before using **Test webhook**. A queued test is
+and optional bearer token; save before using **Send webhook test event**. A queued test is
 not delivered until its result says so. The UI distinguishes AXIS event-service
 acceptance from HTTP acknowledgement and broker receipt.
 

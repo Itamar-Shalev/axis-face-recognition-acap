@@ -45,7 +45,7 @@ and [AXIS send-event example](https://github.com/AxisCommunications/acap-native-
    choose the action supported by your camera and integration.
 7. Validate the rule with an actual stable recognition or unknown decision.
 
-The app's **Test AXIS event** operation sends a `Recognition` metadata event with
+The app's **Send AXIS test event** operation sends a `Recognition` metadata event with
 `type: "test"`. It deliberately does not impersonate a recognized person or
 activate the `Recognized`/`Unknown` conditions. This lets an event-stream consumer
 be tested without generating a face decision.
@@ -165,7 +165,7 @@ message delivery must be checked at the receiver.
 ## Webhook setup and payload
 
 In the app's integration settings, enable the webhook, enter its HTTP(S) URL,
-optionally enter a bearer token, and save. Use **Test webhook**, then inspect the
+optionally enter a bearer token, and save. Use **Send webhook test event**, then inspect the
 matching event's delivery result. A test is routed only to the requested channel.
 
 The request is a JSON `POST` with `Content-Type: application/json` and an
