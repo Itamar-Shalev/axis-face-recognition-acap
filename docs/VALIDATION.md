@@ -10,13 +10,15 @@ This document separates implemented source from validated execution.
 | OpenCV JSON gallery interoperability | Checked using OpenCV 4.14 |
 | Model inference on a development computer | YuNet detection, SFace embedding, and local enrollment passed using an upstream sample image |
 | ACAP SDK 13 target compilation | Passed: aarch64 compilation, linking, manifest validation and EAP packaging in GitHub Actions |
-| EAP installation on AXIS Q1728 / OS 13.0.114 | Pending camera access |
+| EAP installation on AXIS Q1728 / OS 13.0.114 | Confirmed by user report and Apps screenshot on 2026-12-08 |
+| On-camera face detection and video boxes | Confirmed in user-provided video screenshot and short App log excerpt |
 | On-camera recognition and sustained performance | Pending camera test |
 
 Portable tests do not validate target compilation or camera behavior. The SDK
-build has now passed; VDO behavior, camera graphics, runtime library loading,
-dynamic-user permissions and sustained inference performance still require an
-actual camera test.
+build passed, and the first camera smoke test exercised runtime library loading,
+RGB capture through VDO, face detection and blue video boxes. SSH gallery upload,
+named identification, other image configurations and sustained operation remain
+unverified on the camera.
 
 Development-computer inference was exercised with OpenCV 4.14.0 and the exact
 checksum-pinned public models. The test used OpenCV's public sample image,
@@ -56,14 +58,47 @@ matched the pinned public models.
 
 EAP SHA-256: `189c7f15c4b0ffdeccb660671dd4b17def1dc4fa22598f17449a84da99d8cb07`
 
-Installation and execution on the camera remain unverified.
+The camera smoke test below used the development package supplied from this build.
 
 ## First camera test
 
-Record the date, Git commit, EAP checksum and exact camera firmware before testing.
+### Observed detection-only result: 2026-12-08
 
-1. Confirm the unsigned EAP installs with the camera's Developer Mode vendor ID.
-2. Start with no gallery. Confirm blue face boxes and the explicit detection-only log.
+Evidence consists of the user's installation/startup confirmation, an Apps
+screenshot showing version 0.1.0 running, a video screenshot with a blue face box,
+and an App log excerpt spanning approximately 58 seconds. This is evidence from
+user-provided screenshots, not a direct remote measurement session. The supplied
+EAP was built from commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db`.
+The target firmware was reported as AXIS OS 13.0.114.
+
+The log reports:
+
+- Gallery: 0 people and 0 reference templates; detection-only mode.
+- Capture: RGB 640 × 360, pitch 1920, requested 3 FPS, one OpenCV thread.
+- Face counts: 0 or 1, with corresponding displayed counts.
+- Processed FPS: 2.65 in the initial window, then 2.98–3.02 in the shown windows.
+- Mean inference/overlay processing time: approximately 288–296 ms.
+- No application error or stop message is visible in the supplied excerpt.
+
+These timing values are from detection-only operation with no enrolled people.
+They do not establish the speed of SFace identity extraction and comparison,
+long-term stability, CPU utilization, or end-to-end video latency. Recognition
+performance must be measured again after loading a gallery.
+
+The video screenshot shows a 4K/25 FPS camera capture mode; the application's
+640 × 360/3 FPS request is a separate analytics stream. The Apps screenshot also
+shows Image Health Analytics, Object Analytics and Tailscale running. Resource
+utilization was not provided.
+
+Only these technical observations are recorded publicly. The source screenshots,
+camera address and serial number, and any face imagery are not included here.
+
+### Remaining camera validation
+
+Record the date, Git commit, EAP checksum and exact camera firmware for each test.
+
+1. Confirm the unsigned EAP installs with the camera's Developer Mode vendor ID. **Confirmed in the first smoke test.**
+2. Start with no gallery. Confirm blue face boxes and the explicit detection-only log. **Confirmed in the first smoke test.**
 3. Enroll the owner locally and upload the gallery using the app SSH account.
 4. Restart the app. Confirm the number of people/templates in App log.
 5. Test enrolled faces, unregistered faces, different angles and a no-face scene.
@@ -76,19 +111,21 @@ Record the date, Git commit, EAP checksum and exact camera firmware before testi
 11. Test camera rotation after the baseline succeeds; record any coordinate mismatch.
 12. Leave the app running and inspect logs/resource use for accumulation or stalls.
 
-## Results to fill after hardware testing
+## Hardware test results
 
 | Measurement | Result |
 | --- | --- |
-| Date / commit | Pending |
+| Date / commit | 2026-12-08; supplied EAP source `1a9ed0d25ba93a56c62211edf4e8749817ff28db` |
 | Camera / firmware | AXIS Q1728 / 13.0.114 (user-reported target) |
 | EAP SHA-256 | `189c7f15c4b0ffdeccb660671dd4b17def1dc4fa22598f17449a84da99d8cb07` |
 | SDK build | Passed: manual run 48088011640, commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db` |
-| Installation | Pending |
-| Detection / recognition | Pending |
-| One-face processed FPS | Pending measurement |
+| Installation | User confirmed; version 0.1.0 shown running in Apps |
+| Detection / recognition | Detection and blue boxes confirmed; named identification pending |
+| Detection-only processed FPS | Initial window 2.65; subsequent shown windows 2.98–3.02, with 0 or 1 face |
+| Mean detection/overlay processing time | Approximately 288–296 ms in the supplied log excerpt |
+| One-face recognition processed FPS | Pending enrollment and measurement |
 | Five-face processed FPS | Pending measurement |
-| CPU / memory / other apps | Pending measurement |
+| CPU / memory / other apps | CPU and memory unmeasured; Image Health Analytics, Object Analytics and Tailscale shown running |
 | Shutdown / restart | Pending |
 
 ## How to report a problem
