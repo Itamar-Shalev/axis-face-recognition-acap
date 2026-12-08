@@ -34,7 +34,7 @@ def valid_vendor_id(value: str) -> str:
     return value
 
 
-def prepare_context(context: Path, vendor_id: str, models: dict[str, Path]) -> None:
+def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vendor_name: str | None = None) -> None:
     """Only public application inputs enter the Docker context."""
     app_destination = context / "app"
     app_destination.mkdir(parents=True)
@@ -45,12 +45,26 @@ def prepare_context(context: Path, vendor_id: str, models: dict[str, Path]) -> N
             source.name in allowed_names or source.suffix in allowed_suffixes
         ):
             shutil.copy2(source, app_destination / source.name)
+    # Explicit public asset lists, never recursive application-data copies.
+    for relative in (
+        "html/index.html", "html/app.js", "html/app.css",
+        "third_party/json.hpp", "third_party/nlohmann-JSON-LICENSE.txt",
+    ):
+        source = PROJECT_ROOT / "app" / relative
+        if source.is_file():
+            target = app_destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
     licenses = PROJECT_ROOT / "app" / "licenses"
     if licenses.is_dir():
         shutil.copytree(licenses, app_destination / "licenses")
     manifest_path = app_destination / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["acapPackageConf"]["setup"]["vendorId"] = valid_vendor_id(vendor_id)
+    if vendor_name:
+        if len(vendor_name.encode("utf-8")) > 128 or any(ord(c) < 32 for c in vendor_name):
+            raise ValueError("Vendor name must be the exact portal name, at most 128 UTF-8 bytes without controls.")
+        manifest["acapPackageConf"]["setup"]["vendor"] = vendor_name
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
     )
@@ -75,6 +89,8 @@ def main() -> int:
              "can also be set in ACAP_VENDOR_ID",
     )
     parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "models")
+    parser.add_argument("--vendor", default=os.environ.get("ACAP_VENDOR_NAME") or None,
+                        help="exact vendor name shown by the ACAP signing service; default uses the project vendor")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "dist")
     parser.add_argument(
         "--jobs", type=int, default=2,
@@ -100,7 +116,7 @@ def main() -> int:
             temporary_path = Path(temporary)
             context = temporary_path / "context"
             context.mkdir()
-            prepare_context(context, args.vendor_id, models)
+            prepare_context(context, args.vendor_id, models, args.vendor)
             run([
                 "docker", "build", "--platform=linux/amd64",
                 "--build-arg", f"BUILD_JOBS={args.jobs}",
