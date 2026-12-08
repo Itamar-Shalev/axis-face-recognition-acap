@@ -1,3 +1,5 @@
+> **Version 0.2:** normal enrollment and settings are now in **Apps → Face Recognition Lab → Open**. Start with the [GUI guide](GUI_GUIDE.md). This page preserves the optional computer-side build and legacy enrollment workflow. Do not overwrite a GUI-managed gallery via SSH unless you intend to replace its reference-image associations.
+
 # Windows setup: from source to the camera
 
 Target: AXIS Q1728, ARTPEC-9, AXIS OS **13.0.114**.

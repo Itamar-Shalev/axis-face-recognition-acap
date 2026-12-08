@@ -1,0 +1,138 @@
+# Camera GUI guide — version 0.2
+
+## Open the application
+
+Install the EAP through **Apps → Add app**, start **Face Recognition Lab**, and
+click **Open**. The app uses the camera's administrator login. The relative path
+is `/local/face_recognition/index.html`; the same package works with the device's
+LAN address, hostname or permitted remote connection.
+
+The UI and inference run on the camera. No internet connection or external web
+assets are needed for the interface. An external endpoint is contacted only if
+you explicitly configure and enable an integration.
+
+## First enrollment
+
+1. Open **Live overview**. Wait until the camera image and frame age are updating.
+2. Stand in the intended scene with a clearly visible, sufficiently large face.
+   Check the face card's quality reasons. Blue can mean pending confirmation or
+   insufficient quality; it does not automatically mean a new person.
+3. Open **Face captures**. Select a clear capture, or several captures showing
+   modestly different angles of the **same person**. Only eligible captures can
+   be registered. Selection is limited to 20 references per person.
+4. Choose **Enroll**, enter a unique display name and save.
+5. Return to **Live overview**. Once current comparisons pass the matching rules
+   for the configured consecutive observations, the name appears with the score.
+6. Test a second person who is not enrolled, and test looking away or moving out
+   of frame. Poor quality must remain distinguishable from an evaluated Unknown.
+
+Captures update at the configured interval, not for every video frame. Enrollment
+uses the embedding extracted from the source image when the capture was made;
+it does not re-extract an embedding from the compressed UI thumbnail.
+
+For additional references, select eligible captures and choose the existing
+person. Registering captures from different people under one name will degrade
+identification; the application cannot know that a user-supplied label is correct.
+
+## People and backups
+
+**People** lists the name, number of reference templates and a reference portrait.
+You can add references, rename or delete a person. Deleting the person removes
+its active templates and enrolled portraits. Historical capture/event records
+are separate observations and retain their original labels until their own
+expiry or explicit clearing.
+
+**Export gallery** creates a private JSON backup of names, templates and all GUI
+enrollment reference images. **Import gallery** validates the model and data,
+then replaces the current gallery after confirmation. Legacy schema-1 galleries
+from the Python enrollment tool are supported without portraits.
+
+An imported backup restores identities, not camera network settings, webhook
+credentials, capture history or broker configuration. Use this to transfer
+registered people to another compatible camera after installing the app.
+
+Keep backups outside the public Git repository. Reference images persist until
+intentional deletion or gallery replacement; they are not protected from app
+uninstallation, a factory reset or storage failure.
+
+## Recognition settings
+
+| Setting | Initial value | Effect |
+| --- | --- | --- |
+| Detection threshold | 0.80 | Minimum YuNet face-candidate score |
+| Match threshold | 0.50 | Minimum best-person cosine similarity |
+| Other-person margin | 0.05 | Required separation from the next different registered person |
+| Minimum face size | 80 pixels | Minimum source face width and height |
+| Minimum eye distance | 24 pixels | Minimum landmark distance in the source image |
+| Minimum sharpness | 35 | Laplacian variance on a normalized 128 × 128 grayscale face crop |
+| Consecutive observations | 2 | Current accepted outcomes required before recognition/unknown events |
+| Event cooldown | 10 seconds | Minimum interval per track between identity events |
+| Capture interval | 5 seconds | Minimum interval per track for saved face crops |
+
+The sharpness measure has no percentage interpretation. Pose, exposure, blur,
+landmark accuracy and distance all affect comparisons. Move closer or improve
+the camera view before lowering identity thresholds to compensate for poor
+images. A very low match threshold can accept the wrong registered identity.
+
+Changes are saved to camera-private storage and apply to subsequent frames.
+Changing settings or the gallery clears pending track confirmations. The app
+never treats an old positive match as a current positive result after current
+comparisons fail.
+
+## History and capacity
+
+Set the maximum retention age from 1 to 90 days, capture count from 50 to 10,000,
+and history capacity from 16 to 1,024 MiB. Defaults are 90 days, 2,000 captures
+and 128 MiB. Storage remains app-private internal storage in this version.
+
+FIFO removes the oldest captures when **any** configured limit is reached. The
+app also reserves 32 MiB of free filesystem space. If it cannot save, the GUI
+reports a storage warning while inference continues. Enrolled images are copied
+into a separate directory and are not included in history eviction.
+
+The browser displays the newest 100 captures, with the full stored count in the
+status area. It does not yet provide paging/search across the entire archive.
+The event list shows the newest 100 of the latest 500 persisted event records.
+Event writes are buffered for up to 10 seconds; sudden power loss can lose the
+last unflushed event records. Capture and gallery writes are atomic.
+
+## Events and MQTT
+
+Enable the required outputs in **Settings**. For webhooks, set the HTTP(S) URL
+and optional bearer token; save before using **Test webhook**. A queued test is
+not delivered until its result says so. The UI distinguishes AXIS event-service
+acceptance from HTTP acknowledgement and broker receipt.
+
+For MQTT, configure the device's broker under **System → MQTT**, then use
+**Check MQTT status** and the explicit **Enable Face Lab publishing** action.
+The action merges the application's event filter into the latest camera
+publication configuration and preserves existing filters and options. Use a
+subscriber to verify that an actual recognition event reaches your broker.
+
+See [EVENTS.md](EVENTS.md) for payloads, filter syntax and receiver examples.
+
+## Device acceptance test
+
+After upgrading from 0.1, verify the new version independently:
+
+1. **Open and authentication:** administrator succeeds; a viewer cannot access
+   app data or mutation endpoints.
+2. **Live alignment:** face boxes align after movement and reconnect; stale data
+   is labeled instead of appearing live.
+3. **First enrollment:** select 2–3 usable captures, register one person and see
+   the name on later current frames.
+4. **Unknown and quality:** test an unregistered person and poor/turned-away
+   faces. Record missed matches and wrong matches separately.
+5. **Persistence:** restart the app; names, templates, portraits and settings
+   remain. Export and import a backup on a spare/test camera when available.
+6. **Retention:** lower the history count/capacity, collect enough captures and
+   confirm older history expires while registered portraits remain.
+7. **Rules and webhook:** verify native conditions in camera Rules and confirm a
+   receiver gets a real face event with the expected event ID and score fields.
+8. **MQTT:** verify camera-reported status and an actual received message; API
+   acceptance alone is insufficient.
+9. **Load:** check FPS, frame age, app log and storage over a representative
+   extended run with other installed analytics enabled.
+
+A second ARTPEC-9 model needs the same acceptance steps. The app currently uses
+CPU models and has no liveness feature or established biometric error rates.
