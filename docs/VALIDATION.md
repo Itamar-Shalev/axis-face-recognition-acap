@@ -38,10 +38,25 @@ manifest, and created `Face_Recognition_Lab_0_1_0_aarch64.eap`.
 
 That automatic build used a synthetic vendor ID solely for compilation and
 packaging validation. Its EAP was discarded intentionally. It is not an
-installation artifact for a camera. A manual build with the vendor ID from the
-camera's installed Developer Mode app is still required, followed by the
-hardware tests below. The manual artifact job was skipped as expected in this
-push-triggered run.
+installation artifact for a camera. The manual artifact job was skipped as
+expected in this push-triggered run.
+
+## First development EAP
+
+[GitHub Actions run 48088011640](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48088011640)
+passed for commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db`.
+The manual build used the vendor ID from the camera's installed Developer Mode
+app and uploaded the `face-recognition-acap-aarch64` artifact.
+
+The artifact contains `Face_Recognition_Lab_0_1_0_aarch64.eap`, package license
+text and `SHA256SUMS`. The downloaded EAP checksum was verified against
+`SHA256SUMS`, and its manifest vendor ID was checked against Developer Mode.
+The executable was confirmed as 64-bit ARM, and both embedded model checksums
+matched the pinned public models.
+
+EAP SHA-256: `189c7f15c4b0ffdeccb660671dd4b17def1dc4fa22598f17449a84da99d8cb07`
+
+Installation and execution on the camera remain unverified.
 
 ## First camera test
 
@@ -67,8 +82,8 @@ Record the date, Git commit, EAP checksum and exact camera firmware before testi
 | --- | --- |
 | Date / commit | Pending |
 | Camera / firmware | AXIS Q1728 / 13.0.114 (user-reported target) |
-| EAP SHA-256 | Pending build with the camera's Developer Mode vendor ID |
-| SDK build | Passed for the commit recorded above; camera-specific build pending |
+| EAP SHA-256 | `189c7f15c4b0ffdeccb660671dd4b17def1dc4fa22598f17449a84da99d8cb07` |
+| SDK build | Passed: manual run 48088011640, commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db` |
 | Installation | Pending |
 | Detection / recognition | Pending |
 | One-face processed FPS | Pending measurement |
