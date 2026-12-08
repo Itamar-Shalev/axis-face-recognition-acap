@@ -132,8 +132,9 @@ It does not contain camera addresses, OAK values, passwords, photos or galleries
 The vendor ID is embedded in the package manifest as required by Axis; only enter
 the vendor ID here, **never the camera's OAK**.
 
-An Actions check badge is not included until actual remote runs exist. Check
-the target-build job separately from portable tests to verify ARM compilation.
+For pushes and pull requests, check **Verify aarch64 cross-compilation** separately
+from portable tests. For a manual build, check **Build unsigned aarch64 EAP** and
+its uploaded artifact.
 
 ## Configuration
 
@@ -167,8 +168,12 @@ See [validation status and the camera checklist](docs/VALIDATION.md).
 
 The first [SDK aarch64 build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/47715419141),
 including compilation, linking, manifest validation and EAP packaging. That
-automatic check used a synthetic vendor ID and discarded its package. Building
-with the camera's Developer Mode vendor ID, installation, on-camera inference
+automatic check used a synthetic vendor ID and discarded its package.
+
+A subsequent [manual development-package build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48088011640)
+for commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db`, using the vendor ID from
+the camera's installed Developer Mode app. The EAP and its checksum are recorded
+in [validation status](docs/VALIDATION.md). Installation, on-camera inference
 and sustained performance still require validation. No claim of real-time
 performance or biometric accuracy is made.
 
@@ -204,7 +209,7 @@ private photos or a camera.
 
 ## Roadmap
 
-- Build with the camera's Developer Mode vendor ID and complete the Q1728 camera test, recording exact results.
+- Install the built development EAP and complete the Q1728 camera test, recording exact results.
 - Add a live app interface with face names and enrollment management.
 - Add camera events or MQTT integration after stable identification is established.
 - Evaluate DLPU-compatible models and the complete conversion pipeline.
