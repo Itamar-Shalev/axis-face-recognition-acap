@@ -4,6 +4,8 @@
 
 By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GUIDE.md) · [Events and MQTT](docs/EVENTS.md) · [Build and distribution](docs/DISTRIBUTION.md) · [Validation](docs/VALIDATION.md)
 
+[מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
+
 ## Version 0.2
 
 Open **Apps → Face Recognition Lab → Open** in the camera. Detect faces, inspect
@@ -51,7 +53,7 @@ and requires its own device acceptance test. See the dated [validation record](d
 4. Click **Open** and sign in with a camera administrator account if prompted.
 5. In **Live overview**, check that the frame age changes, detections line up with
    the current image and the application reports actual processing FPS.
-6. In **Face captures**, select clear captures of one person, choose **Enroll**, enter
+6. In **Face captures**, select clear captures of one person, choose **Register selected**, enter
    the person's name and save. Later accepted matches display the name in the GUI.
 
 The normal GUI workflow requires no Python, Docker or SSH on the viewing computer.
