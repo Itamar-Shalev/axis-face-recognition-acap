@@ -13,7 +13,7 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev).
 | Models | OpenCV YuNet + SFace |
 | Execution | On-camera CPU, one OpenCV thread |
 | Package | `face_recognition`, version 0.1.0 |
-| Status | Experimental; SDK aarch64 build passed, camera validation pending |
+| Status | Experimental; camera detection and boxes confirmed, identity validation pending |
 
 This version deliberately uses OpenCV's CPU backend. The camera has a DLPU, but
 these ONNX models have **not** been converted or validated for that accelerator.
@@ -173,9 +173,14 @@ automatic check used a synthetic vendor ID and discarded its package.
 A subsequent [manual development-package build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48088011640)
 for commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db`, using the vendor ID from
 the camera's installed Developer Mode app. The EAP and its checksum are recorded
-in [validation status](docs/VALIDATION.md). Installation, on-camera inference
-and sustained performance still require validation. No claim of real-time
-performance or biometric accuracy is made.
+in [validation status](docs/VALIDATION.md).
+
+On 2026-12-08, user-provided camera screenshots and an approximately one-minute
+App log excerpt confirmed installation, startup, face detection and blue video
+boxes on the Q1728. With an empty enrollment gallery, the log reported about
+3 processed FPS at 640 × 360 on the CPU. This was a detection-only smoke test;
+named identification, recognition performance and sustained operation still
+require validation. No biometric accuracy claim is made.
 
 Portable checks:
 
@@ -209,7 +214,7 @@ private photos or a camera.
 
 ## Roadmap
 
-- Install the built development EAP and complete the Q1728 camera test, recording exact results.
+- Enroll a person and validate named identification on the Q1728, then complete the remaining camera tests.
 - Add a live app interface with face names and enrollment management.
 - Add camera events or MQTT integration after stable identification is established.
 - Evaluate DLPU-compatible models and the complete conversion pipeline.
