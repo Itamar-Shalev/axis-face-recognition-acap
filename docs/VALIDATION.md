@@ -1,3 +1,21 @@
+# Version 0.2 validation — 2026-12-09
+
+Implemented source: camera GUI, full-source alignment, quality gates, on-camera enrollment, private reference photos, FIFO, backups, AXIS events, webhooks and camera-managed MQTT.
+
+- Host Python suite: 23 checks passed, including real localhost HTTP/TLS delivery.
+- Host runtime integration: 135 checks passed for enrollment, gallery backup/import and restart, FIFO/reference separation, validation, permissions and callback reentry passed.
+- FastCGI request policy: 134 checks passed. Actual FastCGI Unix-socket transport is covered separately in CI; the local editor sandbox cannot create that socket type.
+- Browser tests with synthetic API fixtures passed live frame sequencing, enrollment, settings, backup import/export, responsive layout, errors, safe name rendering and keyboard interaction.
+- Native SDK package build: pending the version 0.2 workflow run.
+- Q1728 version 0.2 installation, on-camera GUI, native events, MQTT receiver and sustained performance: **not yet tested**.
+- Biometric error rates, liveness and DLPU acceleration: **not validated / not implemented**.
+
+The device acceptance steps are in [GUI_GUIDE.md](GUI_GUIDE.md). Do not reuse the older 0.1 detection benchmark as a 0.2 performance claim.
+
+---
+
+## Historical version 0.1 record
+
 # Validation status
 
 This document separates implemented source from validated execution.

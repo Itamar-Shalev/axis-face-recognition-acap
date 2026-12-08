@@ -36,12 +36,15 @@ RUN . /opt/axis/acapsdk/environment-setup* && \
       -D CMAKE_INSTALL_RPATH='$ORIGIN' \
       -D CMAKE_BUILD_WITH_INSTALL_RPATH=ON \
       -D BUILD_SHARED_LIBS=ON \
-      -D BUILD_LIST=core,imgproc,dnn,objdetect \
+      -D BUILD_LIST=core,imgproc,imgcodecs,dnn,objdetect \
       -D BUILD_TESTS=OFF -D BUILD_PERF_TESTS=OFF -D BUILD_EXAMPLES=OFF \
       -D BUILD_opencv_apps=OFF -D BUILD_DOCS=OFF \
       -D BUILD_JAVA=OFF -D BUILD_opencv_python2=OFF -D BUILD_opencv_python3=OFF \
       -D BUILD_PROTOBUF=ON -D PROTOBUF_UPDATE_FILES=OFF \
       -D BUILD_ZLIB=ON \
+      -D WITH_JPEG=ON -D BUILD_JPEG=ON \
+      -D WITH_PNG=OFF -D WITH_TIFF=OFF -D WITH_WEBP=OFF \
+      -D WITH_AVIF=OFF -D WITH_JPEGXL=OFF \
       -D WITH_OPENCL=OFF -D WITH_OPENCLAMDBLAS=OFF -D WITH_OPENCLAMDFFT=OFF \
       -D WITH_CUDA=OFF -D OPENCV_DNN_CUDA=OFF -D OPENCV_DNN_OPENCL=OFF \
       -D OPENCV_DNN_TFLITE=OFF -D WITH_FLATBUFFERS=OFF \
@@ -58,8 +61,11 @@ RUN . /opt/axis/acapsdk/environment-setup* && \
 WORKDIR /opt/app
 COPY app/ ./
 
-RUN mkdir -p lib licenses && \
+RUN mkdir -p lib licenses certs && \
     cp -P "$OPENCV_BUILD"/lib/libopencv*.so* ./lib/ && \
+    cp /etc/ssl/certs/ca-certificates.crt certs/ca-certificates.crt && \
+    cp third_party/nlohmann-JSON-LICENSE.txt licenses/nlohmann-JSON-LICENSE.txt && \
+    cat licenses/nlohmann-JSON-LICENSE.txt >> LICENSE && \
     cp "$OPENCV_SOURCE/LICENSE" licenses/OpenCV-LICENSE.txt && \
     while IFS= read -r -d '' notice; do \
       printf '\n\n--- %s ---\n' "${notice#$OPENCV_SOURCE/}" >> LICENSE; \
@@ -77,7 +83,9 @@ RUN . /opt/axis/acapsdk/environment-setup* && \
       -a model/face_recognition_sface_2021dec.onnx \
       -a licenses/YuNet-LICENSE.txt \
       -a licenses/SFace-LICENSE.txt \
-      -a licenses/OpenCV-LICENSE.txt && \
+      -a licenses/OpenCV-LICENSE.txt \
+      -a licenses/nlohmann-JSON-LICENSE.txt \
+      -a certs/ca-certificates.crt && \
     mkdir -p /opt/output && \
     cp ./*.eap ./*_LICENSE.txt /opt/output/
 

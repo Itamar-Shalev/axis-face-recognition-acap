@@ -1,239 +1,200 @@
 # Face Recognition Lab for AXIS ACAP
 
-**A native C++ learning project for detecting faces and recognizing locally enrolled people on an AXIS camera.**
+**A native camera application with a live interface, on-camera enrollment, a private identity gallery, and event integrations.**
 
-By [Itamar Shalev](https://github.com/Itamar-Shalev).
+By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GUIDE.md) · [Events and MQTT](docs/EVENTS.md) · [Build and distribution](docs/DISTRIBUTION.md) · [Validation](docs/VALIDATION.md)
 
-| Target | Implementation |
+[מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
+
+## Version 0.2
+
+Open **Apps → Face Recognition Lab → Open** in the camera. Detect faces, inspect
+model scores and image quality, select captures to register people, manage the
+gallery, and configure recognition and retention without a separate computer-side
+enrollment workflow.
+
+| Area | Implemented behavior |
 | --- | --- |
-| Camera | AXIS Q1728 |
-| AXIS OS | 13.0.114 |
-| Processor / build architecture | ARTPEC-9 / `aarch64` |
-| SDK | ACAP Native SDK 13.0.0 |
-| Models | OpenCV YuNet + SFace |
-| Execution | On-camera CPU, one OpenCV thread |
-| Package | `face_recognition`, version 0.1.0 |
-| Status | Experimental; camera detection and boxes confirmed, identity validation pending |
+| Live view | Camera JPEG preview with matching frame-sequence boxes, names, detection and similarity scores, quality reasons, throughput and frame age |
+| Captures | Bounded face-crop history; select one or multiple clear captures for enrollment |
+| People | Register, add references, rename, delete, export and restore a private backup |
+| Settings | Detection/matching thresholds, ambiguity margin, quality gates, consecutive confirmations, capture/event intervals and storage limits |
+| Events | Native AXIS Rules events, a richer MQTT-compatible event, and asynchronous HTTP/HTTPS webhooks |
+| Retention | FIFO history, maximum 90 days, with count and byte limits; enrolled reference images do not expire automatically |
+| Integration feedback | Actual AXIS event-service acceptance and webhook results; MQTT connection/publication checked through the camera APIs |
+| Authentication | Camera administrator account, camera Apache/FastCGI, same-origin request protection; no separate public server port |
 
-This version deliberately uses OpenCV's CPU backend. The camera has a DLPU, but
-these ONNX models have **not** been converted or validated for that accelerator.
-Requested capture FPS is not a performance guarantee.
+### Target and current limits
 
-## What it does
-
-- Captures RGB frames from the camera through VDO, requesting 640 × 360 at 3 FPS.
-- Detects faces and landmarks with YuNet.
-- Aligns each selected face, extracts an SFace embedding, and compares it with a
-  private gallery of enrolled people.
-- Returns a name only if the best identity passes a cosine threshold and is
-  sufficiently separated from the next identity; otherwise returns `Unknown`.
-- Draws face boxes on the camera stream and reports names and scores in **App log**.
-- Supports private enrollment on your computer and a separate SSH gallery upload.
-- Handles termination, video-buffer cleanup, gallery reloads, and bounded work per frame.
-
-**Video shows colored boxes. Names appear in App log in this first version.**
-
-| Box | Meaning |
+| Item | Value |
 | --- | --- |
-| Green | An enrolled identity passed the matching decision |
-| Orange | Face evaluated; identity is `Unknown` |
-| Blue | Identification was not evaluated: no gallery or the per-frame limit was reached |
+| Initial camera | AXIS Q1728 |
+| Hardware / architecture | ARTPEC-9 / `aarch64` |
+| AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
+| Package | `face_recognition`, version `0.2.0` |
+| Models | Pinned OpenCV YuNet and SFace ONNX models |
+| Execution | On-camera CPU, one OpenCV thread; **DLPU acceleration is not implemented** |
+| Source / detector | Request 1280 × 720 RGB; run detection on an aspect-preserving image with longest edge 640 |
+| Work limit | Up to 32 displayed faces and 5 identity extractions per frame, largest usable faces first |
+| Initial rate | Request 3 FPS; actual processing rate depends on faces, camera load and settings |
 
-Up to five faces are evaluated for identity per frame, largest first. Up to 32
-boxes are drawn. Face numbers in logs are frame positions, **not persistent track IDs**.
+This is an independent project under active development. A successful SDK build
+is not a camera validation or an accuracy guarantee. Version 0.1 was exercised on
+the Q1728; version 0.2 changes the source resolution, runtime, storage and web API
+and requires its own device acceptance test. See the dated [validation record](docs/VALIDATION.md).
 
-## Architecture
+## Install and open
 
-```mermaid
-flowchart TD
-    P["Reference photos on your computer"] --> E["Local enrollment: YuNet + SFace"]
-    E --> G["Private gallery.json"]
-    G --> U["SSH upload to camera localdata"]
-    V["Camera RGB frames through VDO"] --> D["YuNet face detection"]
-    D --> A["Face alignment and SFace embedding"]
-    A --> M["Compare enrolled identities"]
-    U --> M
-    M --> B["Colored video boxes"]
-    M --> L["Names or Unknown in App log"]
-```
+1. Obtain an EAP built for your signing vendor or your camera's Developer Mode vendor ID.
+2. Back up your existing gallery before an upgrade. For the original Python workflow,
+   keep the private `gallery.json` already on your computer. Version 0.2 can export a
+   complete private identity backup, including its enrolled reference images.
+3. In the camera, choose **Apps → Add app** and select the EAP. Start **Face Recognition Lab**.
+4. Click **Open** and sign in with a camera administrator account if prompted.
+5. In **Live overview**, check that the frame age changes, detections line up with
+   the current image and the application reports actual processing FPS.
+6. In **Face captures**, select clear captures of one person, choose **Register selected**, enter
+   the person's name and save. Later accepted matches display the name in the GUI.
 
-Models are downloaded on the build/enrollment computer. Inference and matching
-run inside the camera. The application does not upload frames to a cloud service
-or save face photographs. Enrollment galleries are biometric templates and stay
-outside this public repository.
+The normal GUI workflow requires no Python, Docker or SSH on the viewing computer.
+A gallery created by the original `scripts/enroll.py` remains compatible and is
+assigned persistent IDs at first load. After upgrading, use the GUI to manage
+references; overwriting the gallery with the old SSH workflow replaces its GUI
+reference-image associations.
 
-## Start here
+**Installing on another camera:** the EAP contains application code and public
+models, not your gallery, IP address or credentials. On AXIS OS 13, installation
+without Developer Mode requires a signed EAP. Non-TIP developers can use the
+[official ACAP Signing Service](https://developer.axis.com/acap/how-to-guides/service-portal/acap-application-signing/).
+The account-specific vendor name and vendor ID must match the package. A second
+ARTPEC-9 camera must also meet the OS/API requirements and pass a device test;
+the processor name alone is not universal compatibility certification.
 
-The complete beginner walkthrough is in [Windows setup](docs/SETUP_WINDOWS.md).
+## What the scores mean
 
-1. Install Git, Python 3.10 or newer, and Docker Desktop using Linux containers.
-2. Enable **Developer Mode** on your camera and obtain its case-sensitive `vendorId`.
-3. Clone this repository and build an unsigned development package:
+**Detection score** is YuNet's score for a face candidate. **Similarity** is a
+cosine comparison against the registered SFace templates. The UI may scale them
+for a percentage-style display, but neither is a measured identification accuracy
+or a calibrated probability that a person is who the application says they are.
 
-   ```powershell
-   git clone https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
-   cd axis-face-recognition-acap
-   py scripts/build.py --vendor-id YOUR_VENDOR_ID
-   ```
+| State | Meaning |
+| --- | --- |
+| Recognized / green | Current usable face passed the identity threshold and other-person margin for the configured consecutive observations |
+| Unknown / orange | Usable face received no accepted registered match; this does not establish that it is a globally new person |
+| Pending / blue | Waiting for enough consecutive current observations |
+| Low quality / blue | Too small, blurred, clipped, invalid landmarks, or not evaluated within the per-frame processing limit |
 
-4. Install the `.eap` from `dist/` using the camera's **Apps → Add app**, then start it.
-5. Enroll yourself locally, upload the resulting gallery, and restart the app.
+The app never keeps a previous name on a currently failing comparison merely to
+make the UI appear stable. Brief spatial tracks help consecutive confirmation;
+they are not persistent identity tracking across visits. There is no liveness or
+anti-spoofing feature. Validate your actual scene before using identity events in
+operational decisions.
 
-Without a gallery, the app detects faces and clearly logs that identification is
-not enrolled. A gallery is never included in the EAP or a GitHub Actions artifact.
+## Private storage and FIFO
 
-### Enroll a person
+All runtime data is under the application's `localdata/`, separate from the
+packaged `html/` web directory:
 
-Create a folder such as `private/photos/itamar/` containing clear reference photos
-of that person. Each image must contain exactly one detectable face. The
-`private/` directory and common image formats are ignored by Git.
+| Data | Lifetime |
+| --- | --- |
+| `captures/` | FIFO: expires by age, count, storage capacity, or free-space reserve |
+| `gallery.json` and `people/` | Retained until explicit person deletion, gallery replacement, app uninstallation or device data reset |
+| `settings.json` | Persistent settings; webhook bearer token never returned by the GUI API |
+| `events.json` | Latest 500 events; buffered writes, latest 100 shown in the GUI |
+
+Defaults are **90 days**, **2,000 captures**, and **128 MiB** of capture history.
+Whichever limit is reached first removes the oldest captures. A 32 MiB free-space
+reserve can stop capture saving earlier. These are maximum retention limits,
+not a promise to retain three months on limited flash. Configure the capacity
+for your actual rate and check the storage meter. This version stores app-private
+history on internal app storage; it does not automatically place it on an SD card.
+
+Registered references are copied into `people/`. Clearing the history does not
+remove those copies or their embeddings. Keep periodic private backups; “no
+automatic expiry” does not protect against uninstallation, storage failure or a
+factory reset. Backups contain biometric data and must not be committed to GitHub.
+
+## Events
+
+- **AXIS Rules:** Face present (stateful), Recognized and Unknown (stateless, quality
+  and confirmation gated, with per-track cooldown).
+- **MQTT:** richer recognition events are forwarded by the camera's native MQTT
+  publisher. Configure the broker in **System → MQTT**, then use the app's MQTT
+  controls to check status and enable its event filter while preserving existing
+  publications. Broker delivery is not inferred from AXIS event-service acceptance.
+- **Webhook:** JSON POST with an optional bearer token, a bounded queue, TLS chain
+  and hostname verification, timeouts and explicit sent/failed/dropped results.
+  No automatic retry is used; the receiver can deduplicate by event ID.
+
+Event payloads contain identity labels and scores, not images or embeddings.
+Full topics, schema and examples: [Events and MQTT](docs/EVENTS.md).
+
+## Build from source
+
+Docker Desktop with Linux containers, Python 3.10+ and an internet connection are
+needed on the build computer. The SDK image cross-compiles the target binary.
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-enroll.txt
-.\.venv\Scripts\python.exe scripts/enroll.py --name "Itamar" --images private/photos/itamar
+git clone https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
+cd axis-face-recognition-acap
+py scripts/build.py --vendor-id YOUR_VENDOR_ID
 ```
 
-The script verifies the public models and writes `private/gallery.json`. It stores
-normalized embeddings and display names, not copies of your reference photos.
-Run the same command with another name and image folder to add another person.
-Use `--replace` to replace a named person's existing reference templates.
-
-Enrollment detects faces on an aspect-preserving image with a longest edge of
-at most 640 pixels. It maps the detected box and landmarks back to a larger
-image for SFace alignment. This handles close-up reference photos without
-lowering the detection threshold; every photo must still contain exactly one
-detected face. See [Windows setup](docs/SETUP_WINDOWS.md#5-enroll-yourself).
-
-### Upload the gallery
-
-In the camera, enable SSH access for the Developer Mode application account
-`acap-face_recognition` and set its password. Then run locally:
+For signing, use the exact account-specific vendor values returned by AXIS:
 
 ```powershell
-py scripts/deploy_gallery.py --host CAMERA_IP --gallery private/gallery.json
+py scripts/build.py --vendor-id YOUR_VENDOR_ID --vendor "Exact portal vendor name"
 ```
 
-OpenSSH handles host-key verification and the password prompt. The script uses
-SSH standard input, so an SFTP server is not required. It atomically replaces the
-gallery under `/usr/local/packages/face_recognition/localdata/`. Restart the app
-from **Apps**, then inspect **App log**.
+The build verifies both model checksums, creates a public-input-only Docker
+context, cross-compiles OpenCV and the app, validates the manifest and writes
+`dist/*.eap`, license text and `SHA256SUMS`. It never includes `private/`, camera
+configuration, gallery templates or captured photos.
 
-No password is placed in the command, repository, or build configuration.
+Alternatively, open **Actions → Check and build ACAP → Run workflow**, enter the
+vendor ID and optional exact vendor name, and download the artifact after the
+package job succeeds. Automatic push/PR builds use a synthetic vendor ID and
+discard their packages. Manual builds create the installable development EAP;
+signing remains a separate official service operation.
 
-## Build through GitHub Actions
-
-The **Check and build ACAP** workflow runs portable checks and an SDK target
-compile on pushes and pull requests. The automatic compile uses a synthetic
-vendor ID and discards its package. To build a package for your camera:
-
-1. Open **Actions → Check and build ACAP → Run workflow**.
-2. Enter your Developer Mode `vendorId`, or define the repository variable
-   `ACAP_VENDOR_ID` first.
-3. Download the `face-recognition-acap-aarch64` artifact after a successful run.
-4. Unzip it and install the `.eap` on your matching Developer Mode camera.
-
-The artifact contains the development EAP, license text and `SHA256SUMS`.
-It does not contain camera addresses, OAK values, passwords, photos or galleries.
-The vendor ID is embedded in the package manifest as required by Axis; only enter
-the vendor ID here, **never the camera's OAK**.
-
-For pushes and pull requests, check **Verify aarch64 cross-compilation** separately
-from portable tests. For a manual build, check **Build unsigned aarch64 EAP** and
-its uploaded artifact.
-
-## Configuration
-
-Version 0.1 uses command-line options recorded in the manifest's `runOptions`.
-These are development settings; there is no app settings page yet. Change the
-options and rebuild, or run the binary as the app's SSH user for debugging.
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--fps` | 3 | Requested capture rate, range 1–15 |
-| `--score` | 0.8 | Face detector score threshold |
-| `--nms` | 0.3 | Face-box overlap suppression threshold |
-| `--top-k` | 500 | Detector candidate limit |
-| `--max-faces` | 5 | Maximum identity evaluations per frame |
-| `--match-threshold` | 0.5 | Minimum cosine similarity for a name |
-| `--gallery` | `localdata/gallery.json` | Private reference gallery |
-| `--no-recognition` | off | Detection-only diagnostic mode |
-
-The matching ambiguity margin is currently 0.05. For multiple people, the best
-identity must exceed the next **different identity** by at least this amount.
-Multiple photos of one person are combined using that person's best template.
-
-These thresholds are initial lab settings, not calibrated guarantees. Evaluate
-known and unregistered people under your camera's lighting and viewpoint.
-There is no liveness/anti-spoofing feature, persistent person tracking, or access
-control decision logic in this project.
-
-## Validation and limitations
-
-See [validation status and the camera checklist](docs/VALIDATION.md).
-
-The first [SDK aarch64 build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/47715419141),
-including compilation, linking, manifest validation and EAP packaging. That
-automatic check used a synthetic vendor ID and discarded its package.
-
-A subsequent [manual development-package build passed](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48088011640)
-for commit `1a9ed0d25ba93a56c62211edf4e8749817ff28db`, using the vendor ID from
-the camera's installed Developer Mode app. The EAP and its checksum are recorded
-in [validation status](docs/VALIDATION.md).
-
-On 2026-12-08, user-provided camera screenshots and an approximately one-minute
-App log excerpt confirmed installation, startup, face detection and blue video
-boxes on the Q1728. With an empty enrollment gallery, the log reported about
-3 processed FPS at 640 × 360 on the CPU. This was a detection-only smoke test;
-named identification, recognition performance and sustained operation still
-require validation. No biometric accuracy claim is made.
-
-Portable checks:
-
-```bash
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
-/tmp/test_detection_utils
-g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
-/tmp/test_identity_decision
-```
-
-An additional JSON interoperability check runs when OpenCV is installed. This
-checks the gallery format used by the native OpenCV reader without requiring
-private photos or a camera.
-
-## Repository guide
+### Source organization
 
 | Path | Purpose |
 | --- | --- |
-| `app/face_detection.cpp` | VDO capture, inference loop, boxes, logs, cleanup |
-| `app/recognition.cpp` | Gallery validation, SFace extraction and matching |
-| `app/identity_decision.hpp` | Tested identity threshold and ambiguity decisions |
-| `app/detection_utils.hpp` | Tested arguments and box geometry |
-| `app/manifest.json` | SDK 13 application metadata and declared permissions |
-| `scripts/build.py` | Isolated Docker build, artifact extraction and checksums |
-| `scripts/fetch_model.py` | Public-model download and SHA-256 verification |
-| `scripts/enroll.py` | Local photo enrollment into a private gallery |
-| `scripts/deploy_gallery.py` | Private gallery upload through OpenSSH |
-| `.github/workflows/build.yml` | Portable checks, automatic target compilation, manual EAP build |
-| `docs/` | Setup, validation and development notes |
+| `app/face_detection.cpp` | VDO ownership, full-source alignment, quality measurements and native video boxes |
+| `app/lab_runtime.cpp` | Private storage, gallery migration, track confirmations, FIFO, backups and API semantics |
+| `app/http_api.cpp` | Authenticated FastCGI adapter, request limits, origin and method validation |
+| `app/event_dispatch.cpp` | Native event declarations and independent bounded webhook delivery |
+| `app/html/` | Offline browser GUI; no external scripts, fonts or CDN |
+| `app/recognition.cpp` | Pinned SFace verification and normalized embedding extraction |
+| `scripts/` | Isolated builds, model download and the optional legacy enrollment tools |
+| `tests/` | Runtime, transport, decision, packaging and real local HTTP/TLS tests |
 
-## Roadmap
+The persisted GUI settings are authoritative for detection and matching thresholds.
+The legacy CLI arguments remain accepted for compatibility; use **Settings** to
+change those values. Capture rate, NMS, model paths and the per-frame work cap are
+build/developer settings rather than live GUI controls.
 
-- Enroll a person and validate named identification on the Q1728, then complete the remaining camera tests.
-- Add a live app interface with face names and enrollment management.
-- Add camera events or MQTT integration after stable identification is established.
-- Evaluate DLPU-compatible models and the complete conversion pipeline.
-- Add tracking and identity smoothing based on measured behavior.
+## Development and validation
 
-## Sources and acknowledgments
+See [test commands](tests/README.md), [GUI acceptance steps](docs/GUI_GUIDE.md)
+and the [validation record](docs/VALIDATION.md). Tests use synthetic embeddings,
+public model fixtures and local test receivers; they do not contain private faces.
+The app does not identify people who have not been explicitly enrolled.
 
-- [Axis ACAP documentation](https://developer.axis.com/acap/)
-- [SDK and AXIS OS compatibility](https://developer.axis.com/acap/reference/axis-devices-and-compatibility/)
-- [Developer Mode](https://developer.axis.com/acap/get-started/set-up-developer-environment/set-up-device-advanced/#developer-mode)
-- [Axis Native SDK examples](https://github.com/AxisCommunications/acap-native-sdk-examples)
-- [OpenCV face detection and recognition](https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html)
-- [OpenCV Zoo models](https://github.com/opencv/opencv_zoo)
+Planned work after device acceptance: sustained multi-camera tests, measuring
+false matches and missed matches in realistic scenes, storage options for longer
+histories, and an ARTPEC-9 DLPU model pipeline with its own validation. No DLPU
+speed-up or biometric accuracy result is implied by the current build.
 
-Project code: [MIT license](LICENSE). Model and dependency terms:
-[third-party notices](NOTICE.md). This is an independent personal learning project.
+## Sources and licenses
+
+- [AXIS ACAP documentation](https://developer.axis.com/acap/)
+- [Device and SDK compatibility](https://developer.axis.com/acap/reference/axis-devices-and-compatibility/)
+- [Official SDK examples](https://github.com/AxisCommunications/acap-native-sdk-examples)
+- [OpenCV YuNet/SFace tutorial](https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html)
+- [OpenCV Zoo](https://github.com/opencv/opencv_zoo)
+- [nlohmann/json](https://github.com/nlohmann/json)
+
+Project code: [MIT](LICENSE). Models and dependencies: [third-party notices](NOTICE.md).
+This application is independently developed and is not an AXIS product.

@@ -36,3 +36,20 @@ third-party notices into the package LICENSE. Package consumers should retain
 the generated license file with the EAP.
 
 An MIT license on this repository does not replace these third-party licenses.
+
+## nlohmann/json
+
+The vendored single header is nlohmann/json v3.12.0, commit
+`55f93686c01528224f448c19128836e7df245f72`, under the MIT license.
+Header SHA-256: `aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63`.
+The complete notice is included in `app/third_party/nlohmann-JSON-LICENSE.txt`
+and the built package's license bundle.
+
+## HTTP, JPEG and trust data
+
+The application uses the AXIS OS-provided libfcgi, libcurl, GLib and AXEvent APIs.
+OpenCV imgcodecs is built with its bundled JPEG implementation; the Docker build
+collects OpenCV third-party license files into the package notice. The build
+includes the public CA certificate bundle from its Ubuntu ca-certificates package
+for HTTPS verification when no camera system bundle is available. It contains
+public trust certificates, never a camera certificate or private key.

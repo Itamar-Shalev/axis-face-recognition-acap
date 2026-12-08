@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — GUI and on-camera enrollment
+
+- Add an administrator-only Open page with live frame/box synchronization, capture
+  selection, enrollment, people management, configuration and delivery results.
+- Capture at 1280 x 720 and map a 640-edge detector result back to the source for
+  alignment; add size, eye-spacing, blur and clipping quality gates.
+- Add consecutive current-match confirmation, short spatial tracks and event cooldown.
+- Persist bounded capture history with FIFO up to 90 days, count and byte limits;
+  keep registered reference photos separately with no automatic expiry.
+- Export/import complete private identity backups, including reference portraits.
+- Add native AXIS events, camera-managed MQTT forwarding and asynchronous verified-TLS webhooks.
+- Add FastCGI request policy and real transport tests, private runtime integration
+  tests and real localhost HTTP/TLS delivery tests.
+- Version 0.2 remains CPU based. Device validation and recognition accuracy are
+  tracked separately from source and SDK checks.
+
+## 0.1.0 — enrollment scale correction
 
 - Fix local enrollment of large close-up reference photos by limiting YuNet's
   detection image to a 640-pixel longest edge and mapping all box/landmark

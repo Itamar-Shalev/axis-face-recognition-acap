@@ -10,6 +10,10 @@ on:
         description: "Developer Mode vendorId (optional if ACAP_VENDOR_ID repository variable is set)"
         required: false
         type: string
+      vendor_name:
+        description: "Exact vendor name from the signing service (optional for development builds)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -30,6 +34,10 @@ jobs:
           persist-credentials: false
       - name: Check Python syntax
         run: python3 -m compileall -q scripts tests
+      - name: Install native host test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfcgi-dev libcurl4-openssl-dev
+      - name: Check browser JavaScript syntax
+        run: node --check app/html/app.js
       - name: Install enrollment dependencies for interoperability checks
         run: |
           python3 -m venv .venv-ci
@@ -40,10 +48,16 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
+          g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/lab_runtime.cpp tests/event_dispatch_stub.cpp tests/test_lab_runtime.cpp -o /tmp/test_lab_runtime
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_http_api_policy.cpp -lfcgi -o /tmp/test_http_api_policy
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp app/http_api.cpp tests/http_api_fixture.cpp -lfcgi -o /tmp/http_api_fixture
       - name: Run portable C++ tests
         run: |
           /tmp/test_detection_utils
           /tmp/test_identity_decision
+          /tmp/test_lab_runtime
+          /tmp/test_http_api_policy
+          python3 tests/test_http_api_transport.py /tmp/http_api_fixture
 
   target-build:
     name: Verify aarch64 cross-compilation
@@ -72,6 +86,7 @@ jobs:
     timeout-minutes: 90
     env:
       ACAP_VENDOR_ID: ${{ inputs.vendor_id || vars.ACAP_VENDOR_ID }}
+      ACAP_VENDOR_NAME: ${{ inputs.vendor_name || vars.ACAP_VENDOR_NAME }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

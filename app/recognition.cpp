@@ -213,37 +213,41 @@ void FaceGallery::reload() {
     embedding_dimension_ = dimension;
 }
 
-RecognitionResult FaceGallery::recognize(const cv::Mat& bgr, const cv::Mat& face_row) {
-    RecognitionResult result;
-    if (!enrolled()) {
-        return result;
-    }
+std::vector<float> FaceGallery::extract(const cv::Mat& bgr, const cv::Mat& face_row) {
     if (bgr.empty() || bgr.type() != CV_8UC3 || face_row.type() != CV_32F ||
         face_row.rows != 1 || face_row.cols < 14 ||
         !cv::checkRange(face_row, true, nullptr)) {
-        return result;
+        return {};
     }
     // Degenerate landmarks cannot define a useful similarity transform.
     const float eye_dx = face_row.at<float>(0, 4) - face_row.at<float>(0, 6);
     const float eye_dy = face_row.at<float>(0, 5) - face_row.at<float>(0, 7);
     if (eye_dx * eye_dx + eye_dy * eye_dy < 1.0F) {
-        return result;
+        return {};
     }
 
     cv::Mat aligned;
     cv::Mat embedding;
     recognizer_->alignCrop(bgr, face_row, aligned);
     recognizer_->feature(aligned, embedding);
-    if (embedding.type() != CV_32F || embedding.total() != embedding_dimension_ ||
+    if (embedding.type() != CV_32F || embedding.total() != 128 ||
         !cv::checkRange(embedding, true, nullptr)) {
         throw std::runtime_error("SFace output differs from the enrolled embedding format");
     }
     const auto norm = cv::norm(embedding, cv::NORM_L2);
     if (!std::isfinite(norm) || norm < std::numeric_limits<float>::epsilon()) {
-        return result;
+        return {};
     }
     embedding = embedding.reshape(1, 1);
     embedding /= norm;
+    return std::vector<float>(embedding.ptr<float>(), embedding.ptr<float>() + embedding.total());
+}
+
+RecognitionResult FaceGallery::recognize(const cv::Mat& bgr, const cv::Mat& face_row) {
+    if (!enrolled()) return {};
+    const auto values = extract(bgr, face_row);
+    if (values.empty() || values.size() != embedding_dimension_) return {};
+    const cv::Mat embedding(1, static_cast<int>(values.size()), CV_32F, const_cast<float*>(values.data()));
 
     std::vector<TemplateScore> scores;
     scores.reserve(templateCount());
