@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -396,37 +398,93 @@ struct HttpApi::Impl {
     std::atomic<bool> active{false};
     std::atomic<bool> stopping{false};
     int listener = -1;
+    // Only the worker closes this duplicate. stop() uses it under the mutex to
+    // interrupt the socket, never a descriptor whose lifetime libfcgi controls.
+    std::mutex connection_mutex;
+    int cancellation_fd = -1;
     std::string socket_path;
     std::thread worker;
 
-    void serve() noexcept {
-        FCGX_Request request{};
-        if (FCGX_InitRequest(&request, listener, FCGI_FAIL_ACCEPT_ON_INTR) != 0) {
-            syslog(LOG_ERR, "Cannot initialize the FastCGI request");
-            active = false;
+    bool guard_connection(int connection) noexcept {
+        // Accepted AF_UNIX sockets do not inherit the listener's I/O timeouts.
+        // Apply them before libfcgi reads even the first protocol header.
+        timeval timeout{};
+        timeout.tv_sec = 3;
+        if (::setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            ::setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+            return false;
+        const int duplicate = ::fcntl(connection, F_DUPFD_CLOEXEC, 0);
+        if (duplicate < 0) return false;
+        std::lock_guard<std::mutex> lock(connection_mutex);
+        cancellation_fd = duplicate;
+        // Covers stop() racing between accept() and registration.
+        if (stopping.load()) ::shutdown(cancellation_fd, SHUT_RDWR);
+        return true;
+    }
+
+    void release_connection() noexcept {
+        std::lock_guard<std::mutex> lock(connection_mutex);
+        if (cancellation_fd >= 0) ::close(cancellation_fd);
+        cancellation_fd = -1;
+    }
+
+    void cancel_connection() noexcept {
+        std::lock_guard<std::mutex> lock(connection_mutex);
+        if (cancellation_fd >= 0) ::shutdown(cancellation_fd, SHUT_RDWR);
+    }
+
+    void serve_connection(int connection) noexcept {
+        if (!guard_connection(connection)) {
+            ::close(connection);
+            syslog(LOG_ERR, "Cannot configure the FastCGI connection");
             return;
         }
+        FCGX_Request request{};
+        // libfcgi's public request structure exposes the accepted descriptor.
+        // Attach a connection accepted by us, with no internal listening socket:
+        // a malformed/closed request must not make FCGX_Accept_r silently accept
+        // a different, unguarded connection. Initial keepConnection prevents its
+        // initial Finish call from closing the just-attached descriptor.
+        if (FCGX_InitRequest(&request, -1, FCGI_FAIL_ACCEPT_ON_INTR) != 0) {
+            syslog(LOG_ERR, "Cannot initialize the FastCGI request");
+            ::close(connection);
+            release_connection();
+            return;
+        }
+        request.ipcFd = connection;
+        request.keepConnection = 1;
         while (!stopping.load()) {
             const int result = FCGX_Accept_r(&request);
-            if (result != 0) {
-                if (!stopping.load() && result == -EINTR) continue;
-                if (!stopping.load()) syslog(LOG_ERR, "FastCGI accept stopped unexpectedly");
-                break;
-            }
-            if (stopping.load()) {
-                FCGX_Finish_r(&request);
-                break;
-            }
-            try {
-                respond(request, process(request, handler));
-            } catch (...) {
-                // Covers allocation failure and transport helpers as well as
-                // the application's handler. Never expose request data in logs.
-                syslog(LOG_ERR, "FastCGI request could not be processed");
+            if (result != 0) break;
+            if (!stopping.load()) {
+                try {
+                    respond(request, process(request, handler));
+                } catch (...) {
+                    // Never expose request data or application secrets in logs.
+                    syslog(LOG_ERR, "FastCGI request could not be processed");
+                }
             }
             FCGX_Finish_r(&request);
+            if (request.ipcFd < 0) break;
+            // FCGI_KEEP_CONN requests continue on this same guarded socket.
         }
         FCGX_Free(&request, 1);
+        // Keep the cancellation handle alive through Finish/Free as they can
+        // also block while flushing or draining the underlying connection.
+        release_connection();
+    }
+
+    void serve() noexcept {
+        while (!stopping.load()) {
+            const int connection = ::accept(listener, nullptr, nullptr);
+            if (connection < 0) {
+                if (stopping.load()) break;
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                syslog(LOG_ERR, "FastCGI accept stopped unexpectedly");
+                break;
+            }
+            serve_connection(connection);
+        }
         active = false;
     }
 
@@ -491,17 +549,6 @@ bool HttpApi::start(std::string& error) {
         impl_->cleanup_socket();
         return false;
     }
-    // Linux inherits these limits on accepted Unix sockets. This bounds a
-    // partial body/header or blocked client write without using private libfcgi
-    // request internals. Socket shutdown wakes an idle accept during stop().
-    timeval timeout{};
-    timeout.tv_sec = 3;
-    if (::setsockopt(impl_->listener, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        ::setsockopt(impl_->listener, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
-        error = "Cannot configure bounded FastCGI socket I/O";
-        impl_->cleanup_socket();
-        return false;
-    }
     impl_->stopping = false;
     impl_->active = true;
     try {
@@ -518,6 +565,7 @@ bool HttpApi::start(std::string& error) {
 void HttpApi::stop() noexcept {
     impl_->stopping = true;
     if (impl_->listener >= 0) ::shutdown(impl_->listener, SHUT_RDWR);
+    impl_->cancel_connection();
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_->active = false;
     impl_->cleanup_socket();
