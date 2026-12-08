@@ -29,6 +29,8 @@ MAX_PEOPLE = 100
 MAX_TEMPLATES_PER_PERSON = 20
 MAX_TOTAL_TEMPLATES = 500
 MAX_DIMENSION = 4096
+MAX_REFERENCE_EDGE = 1600
+MAX_DETECTION_EDGE = 640
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 
@@ -151,6 +153,28 @@ def image_paths(values: list[str]) -> list[Path]:
     return selected
 
 
+def bounded_image_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
+    """Fit an image inside max_edge without upscaling or changing its aspect ratio."""
+    scale = min(1.0, max_edge / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def map_detection_to_reference(face: Any, detection_size: tuple[int, int],
+                               reference_size: tuple[int, int]) -> Any:
+    """Map a YuNet box and five landmarks back to the SFace source image.
+
+    Integer resize rounding can produce slightly different horizontal and
+    vertical ratios. The final confidence field is not a coordinate.
+    """
+    mapped = face.copy()
+    scale_x = reference_size[0] / detection_size[0]
+    scale_y = reference_size[1] / detection_size[1]
+    for index in range(0, 14, 2):
+        mapped[index] *= scale_x
+        mapped[index + 1] *= scale_y
+    return mapped
+
+
 def enroll(args: argparse.Namespace) -> tuple[Path, int, int]:
     name = validate_name(unicodedata.normalize("NFC", args.name))
     paths = image_paths(args.images)
@@ -186,22 +210,29 @@ def enroll(args: argparse.Namespace) -> tuple[Path, int, int]:
         height, width = image.shape[:2]
         if height * width > 32_000_000:
             raise ValueError(f"Reference photo exceeds 32 megapixels: {path.name}")
-        scale = min(1.0, 1600.0 / max(height, width))
-        if scale < 1.0:
-            image = cv.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
-                              interpolation=cv.INTER_AREA)
+        reference_size = bounded_image_size(width, height, MAX_REFERENCE_EDGE)
+        if reference_size != (width, height):
+            image = cv.resize(image, reference_size, interpolation=cv.INTER_AREA)
         height, width = image.shape[:2]
-        detector.setInputSize((width, height))
-        _, faces = detector.detect(image)
+        reference_size = (width, height)
+        # Large close-up faces can fall outside YuNet's useful detection scale.
+        # Detect on a bounded image, then align SFace from the higher-detail source.
+        detection_size = bounded_image_size(width, height, MAX_DETECTION_EDGE)
+        detection_image = image if detection_size == reference_size else cv.resize(
+            image, detection_size, interpolation=cv.INTER_AREA)
+        detector.setInputSize(detection_size)
+        _, faces = detector.detect(detection_image)
         count = 0 if faces is None else len(faces)
         if count != 1:
             raise ValueError(f"{path.name}: expected exactly one visible face, detected {count}. "
                              "Use a clear photograph containing only the person being enrolled.")
         face = faces[0]
         if not np.isfinite(face).all() or min(float(face[2]), float(face[3])) < 50:
-            raise ValueError(f"{path.name}: face is invalid or too small (minimum 50 pixels)")
+            raise ValueError(f"{path.name}: face is invalid or too small "
+                             "(minimum 50 pixels in the detection image)")
         if np.linalg.norm(face[4:6] - face[6:8]) < 1.0:
             raise ValueError(f"{path.name}: eye landmarks could not be aligned reliably")
+        face = map_detection_to_reference(face, detection_size, reference_size)
         aligned = recognizer.alignCrop(image, face)
         embedding = recognizer.feature(aligned).reshape(-1).astype(np.float64)
         norm = float(np.linalg.norm(embedding))
