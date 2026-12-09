@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.4 — clear captures, editable profiles and people groups
+
+- Stop persisting low-quality detections. Require separate capture confidence,
+  face size, eye distance and sharpness gates; select a best frame after several
+  consecutive qualified observations. Reduce repeats across brief track changes
+  using a bounded identity/embedding cache and a configurable duplicate window.
+- Add five-landmark consistency and severe-pose checks. Do not JPEG-encode
+  rejected crops. Preserve live quality diagnostics and existing history.
+- Add photo upload inside Manage person. Validate a bounded JPEG before decoding,
+  require exactly one usable face, extract a real SFace reference, and save its
+  portrait. Serialize upload inference against live analysis; native video is
+  independent. Uploads use the existing authenticated write-session transport.
+- Add primary-photo selection, individual reference removal, persistent named
+  groups, multiple group memberships and a group filter. Migrate legacy
+  photo-less references without losing their embeddings.
+- Extend private gallery backups and the Python enrollment tool to preserve
+  reference metadata, primary portraits and groups. Reference images remain
+  separate from capture FIFO. Add regression coverage for persistence, validation,
+  quality filtering, duplicate suppression, UI operations and HTTP body limits.
+
 ## 0.2.3 — camera-compatible write sessions
 
 - Fix enrollment and settings writes when the camera's FastCGI handoff omits

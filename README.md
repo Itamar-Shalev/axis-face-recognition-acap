@@ -6,7 +6,7 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GU
 
 [מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
 
-## Version 0.2
+## Version 0.2.4
 
 Open **Apps → Face Recognition Lab → Open** in the camera. Detect faces, inspect
 model scores and image quality, select captures to register people, manage the
@@ -16,8 +16,8 @@ enrollment workflow.
 | Area | Implemented behavior |
 | --- | --- |
 | Live view | Independent native H.264 camera stream, bounded MJPEG fallback, and a separate analyzed-frame mode with exact frame-sequence boxes and scores |
-| Captures | Bounded face-crop history; select one or multiple clear captures for enrollment |
-| People | Register, add references, rename, delete, export and restore a private backup |
+| Captures | Save only clear, qualified faces; select the best of consecutive observations and suppress repeated identities/crops across short tracking gaps |
+| People | Direct photo upload inside profiles, reference management, primary portrait selection, names, multiple named groups, export and restore |
 | Settings | CPU thread budget, requested analysis rate, detector size and identity work cap; thresholds, quality gates, confirmations, capture/event intervals and storage limits |
 | Events | Native AXIS Rules events, a richer MQTT-compatible event, and asynchronous HTTP/HTTPS webhooks |
 | Retention | FIFO history, maximum 90 days, with count and byte limits; enrolled reference images do not expire automatically |
@@ -31,7 +31,7 @@ enrollment workflow.
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, version `0.2.3` |
+| Package | `face_recognition`, version `0.2.4` |
 | Models | Pinned OpenCV YuNet and SFace ONNX models |
 | Execution | On-camera CPU; default up to 4 OpenCV threads, bounded by available cores; **the installed recognition pipeline does not use the DLPU** |
 | Source / detector | Request 1280 × 720 RGB; detector longest edge configurable as 320, 480 or 640, default 640; landmarks mapped back for full-source alignment |
@@ -39,10 +39,11 @@ enrollment workflow.
 | Analysis rate | Request 15 FPS by default, configurable 1–15; actual measured throughput depends on face count, camera load and settings |
 | Preview rate | Native stream requests 25 FPS independently of analysis; camera capture mode, network and browser determine the achieved rate |
 
-This is an independent project under active development. A successful SDK build
-is not a camera validation or an accuracy guarantee. Version 0.1 was exercised on
-the Q1728; version 0.2 changes the source resolution, runtime, storage and web API
-and requires its own device acceptance test. See the dated [validation record](docs/VALIDATION.md).
+This is an independent project under active development. The user confirmed
+on-camera enrollment and settings writes work in 0.2.3 on the Q1728. The 0.2.4
+capture policy, profile uploads and groups require a device acceptance test of
+their own; a successful SDK build does not measure recognition accuracy.
+See the dated [validation record](docs/VALIDATION.md).
 
 ## Install and open
 
@@ -61,8 +62,9 @@ and requires its own device acceptance test. See the dated [validation record](d
 The normal GUI workflow requires no Python, Docker or SSH on the viewing computer.
 A gallery created by the original `scripts/enroll.py` remains compatible and is
 assigned persistent IDs at first load. After upgrading, use the GUI to manage
-references; overwriting the gallery with the old SSH workflow replaces its GUI
-reference-image associations.
+references and portraits. The updated Python enrollment tool preserves modern
+group/reference metadata when appending, but it does not upload a GUI backup's
+portrait files through the legacy SSH gallery-only workflow.
 
 **Installing on another camera:** the EAP contains application code and public
 models, not your gallery, IP address or credentials. On AXIS OS 13, installation
