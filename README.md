@@ -15,10 +15,10 @@ enrollment workflow.
 
 | Area | Implemented behavior |
 | --- | --- |
-| Live view | Camera JPEG preview with matching frame-sequence boxes, names, detection and similarity scores, quality reasons, throughput and frame age |
+| Live view | Independent native H.264 camera stream, bounded MJPEG fallback, and a separate analyzed-frame mode with exact frame-sequence boxes and scores |
 | Captures | Bounded face-crop history; select one or multiple clear captures for enrollment |
 | People | Register, add references, rename, delete, export and restore a private backup |
-| Settings | Detection/matching thresholds, ambiguity margin, quality gates, consecutive confirmations, capture/event intervals and storage limits |
+| Settings | CPU thread budget, requested analysis rate, detector size and identity work cap; thresholds, quality gates, confirmations, capture/event intervals and storage limits |
 | Events | Native AXIS Rules events, a richer MQTT-compatible event, and asynchronous HTTP/HTTPS webhooks |
 | Retention | FIFO history, maximum 90 days, with count and byte limits; enrolled reference images do not expire automatically |
 | Integration feedback | Actual AXIS event-service acceptance and webhook results; MQTT connection/publication checked through the camera APIs |
@@ -31,12 +31,13 @@ enrollment workflow.
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, version `0.2.1` |
+| Package | `face_recognition`, version `0.2.2` |
 | Models | Pinned OpenCV YuNet and SFace ONNX models |
-| Execution | On-camera CPU, one OpenCV thread; **DLPU acceleration is not implemented** |
-| Source / detector | Request 1280 × 720 RGB; run detection on an aspect-preserving image with longest edge 640 |
-| Work limit | Up to 32 displayed faces and 5 identity extractions per frame, largest usable faces first |
-| Initial rate | Request 3 FPS; actual processing rate depends on faces, camera load and settings |
+| Execution | On-camera CPU; default up to 4 OpenCV threads, bounded by available cores; **the installed recognition pipeline does not use the DLPU** |
+| Source / detector | Request 1280 × 720 RGB; detector longest edge configurable as 320, 480 or 640, default 640; landmarks mapped back for full-source alignment |
+| Work limit | Up to 32 displayed faces; identity extractions configurable from 1 to 20 per frame, default 5, largest usable faces first |
+| Analysis rate | Request 15 FPS by default, configurable 1–15; actual measured throughput depends on face count, camera load and settings |
+| Preview rate | Native stream requests 25 FPS independently of analysis; camera capture mode, network and browser determine the achieved rate |
 
 This is an independent project under active development. A successful SDK build
 is not a camera validation or an accuracy guarantee. Version 0.1 was exercised on
@@ -51,8 +52,9 @@ and requires its own device acceptance test. See the dated [validation record](d
    complete private identity backup, including its enrolled reference images.
 3. In the camera, choose **Apps → Add app** and select the EAP. Start **Face Recognition Lab**.
 4. Click **Open** and sign in with a camera administrator account if prompted.
-5. In **Live overview**, check that the frame age changes, detections line up with
-   the current image and the application reports actual processing FPS.
+5. In **Live overview**, verify that native video plays and the application reports
+   measured analysis FPS separately. Use **Analyzed frames** to inspect exact
+   frame/box alignment and scores.
 6. In **Face captures**, select clear captures of one person, choose **Register selected**, enter
    the person's name and save. Later accepted matches display the name in the GUI.
 
@@ -170,10 +172,19 @@ signing remains a separate official service operation.
 | `scripts/` | Isolated builds, model download and the optional legacy enrollment tools |
 | `tests/` | Runtime, transport, decision, packaging and real local HTTP/TLS tests |
 
-The persisted GUI settings are authoritative for detection and matching thresholds.
-The legacy CLI arguments remain accepted for compatibility; use **Settings** to
-change those values. Capture rate, NMS, model paths and the per-frame work cap are
-build/developer settings rather than live GUI controls.
+The persisted GUI settings are authoritative for performance, detection and
+matching. The legacy CLI arguments remain accepted for compatibility; use
+**Settings** to change analysis FPS, CPU threads, detector size and identity work
+cap. NMS and model paths remain build/developer settings. Capture uses a bounded
+latest-frame handoff: an overloaded analyzer skips superseded frames instead of
+building an increasingly delayed queue. Stage timings and skipped-frame counts
+describe actual work; a requested FPS value is not a throughput guarantee.
+
+Native video and analyzed-frame mode serve different purposes. Native video is
+independent of CPU inference and does not receive unsynchronized browser-drawn
+boxes. Native camera overlays, when present, still update at the analytics rate.
+The analyzed-frame mode retains exact image/box sequencing and therefore runs at
+the achieved analysis rate. See [the GUI guide](docs/GUI_GUIDE.md).
 
 ## Development and validation
 
@@ -184,8 +195,11 @@ The app does not identify people who have not been explicitly enrolled.
 
 Planned work after device acceptance: sustained multi-camera tests, measuring
 false matches and missed matches in realistic scenes, storage options for longer
-histories, and an ARTPEC-9 DLPU model pipeline with its own validation. No DLPU
-speed-up or biometric accuracy result is implied by the current build.
+histories, and an ARTPEC-9 DLPU model pipeline with its own validation. Conversion
+experiments and a standalone Larod probe are documented in
+[ARTPEC9_ACCELERATION.md](docs/ARTPEC9_ACCELERATION.md); they are not enabled in
+the installed application. No DLPU speed-up or biometric accuracy result is
+implied by the current build.
 
 ## Sources and licenses
 

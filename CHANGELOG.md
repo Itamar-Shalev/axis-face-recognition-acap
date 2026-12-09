@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.2 — camera writes, native video and CPU performance
+
+- Accept valid same-origin HTTPS mutations when internal FastCGI scheme metadata
+  is absent or describes an internal HTTP hop. Keep browser Fetch Metadata,
+  normalized Origin/Host authority checks, JSON/custom-header requirements and
+  rejection of foreign origins. Add fixed rejection diagnostics and regression
+  coverage for enrollment and settings through the real adapter.
+- Separate native H.264 video from inference. Request 25 FPS at 720p by default,
+  add 1080p and bounded MJPEG fallback, and retain the exact analyzed-frame mode.
+  Report observed playback and analysis separately; do not draw stale browser
+  boxes over independent native frames.
+- Add persisted analysis FPS, CPU-thread budget, detector-size and per-frame
+  identity-work settings. Defaults request 15 FPS with up to four OpenCV threads;
+  actual throughput is measured, not promised.
+- Keep one latest captured frame instead of accumulating a slow inference queue;
+  preserve full-source landmark alignment and report stage timing and skips.
+- Explain why low-quality captures cannot be enrolled. Preserve identity quality
+  rules, gallery formats, registered portraits and FIFO settings during upgrade.
+- Add separate ARTPEC-9 model-conversion experiments and a Larod diagnostic probe.
+  The shipped recognition pipeline remains CPU-based; no DLPU acceleration or
+  new biometric accuracy result is claimed by this release.
+
 ## 0.2.1 — FastCGI startup compatibility
 
 - Fix the startup guard that rejected the AXIS-provided FastCGI endpoint before
