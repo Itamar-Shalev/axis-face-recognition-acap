@@ -1,4 +1,64 @@
-# Version 0.2.3 — write-session compatibility — 2026-12-10
+# Version 0.2.4 — clear captures and people management — 2026-12-10
+
+## Evidence and scope
+
+The user confirmed that camera version 0.2.3 successfully saves registered
+people and settings. Their screenshots show a connected Q1728 with two people,
+six references and more than 500 captures. Many saved crops are explicitly
+marked `Quality check` with blur, small-face or insufficient-eye-distance reasons.
+Itamar's legacy embedding references have no associated portrait, while a newer
+GUI-enrolled profile has one. This is the reported hardware evidence; no direct
+camera connection is available in the build environment.
+
+## Implemented change
+
+- Gate persistence on usable embeddings and all recognition/capture quality
+  checks. Select the best of consecutive qualifying observations and use a
+  bounded cross-track duplicate cache. Existing history is not purged by upgrade.
+- Add landmark consistency/severe-pose checks and skip encoding rejected crops.
+- Add authenticated profile-photo upload, bounded JPEG header validation before
+  decoding, exact-one-face enrollment and shared inference scheduling. Add primary
+  portrait/reference controls and user-defined multi-membership groups.
+- Migrate legacy embedding-only galleries without losing templates. Backups carry
+  groups, memberships, aligned reference metadata and primary portraits. Failed
+  uploads/validation do not mutate the active gallery.
+- Preserve the 0.2.3 write-session transport and the independent native preview.
+
+## Validation boundaries
+
+Portable suites cover quality gating, best-frame selection, duplicate suppression,
+state persistence, gallery migration/backup, upload transaction failure paths,
+groups, browser interactions and authenticated HTTP body limits. Native OpenCV
+host tests exercise quality measurement, JPEG encoding/decoding and predecode
+rejection; the target build compiles the actual SFace/YuNet photo path into the
+AArch64 package. Refer to the delivered CI and package verification reports for
+actual results and the exact source commit.
+
+The synthetic geometry/quality fixtures are not a recognition-accuracy benchmark.
+No percentage reduction in capture count, on-device upload latency or new-version
+camera acceptance is claimed from these tests. The installed models still run
+on the CPU; this change does not activate the DLPU.
+
+## Device acceptance for this update
+
+1. Export the existing gallery, install as an upgrade, refresh with Ctrl+F5 and
+   verify 0.2.4 plus the previous names/template counts.
+2. Keep one person in view: qualified captures should be spaced by the duplicate
+   interval. Turn away/move out of focus: rejected observations should not add
+   new capture JPEGs. Test two different people in the same scene.
+3. Upload one clear photo into an existing photo-less profile; verify the new
+   reference count and portrait, switch the primary photo and reload the page.
+   Upload a blurred or multi-person photo and check that the profile is unchanged.
+4. Create two groups, assign a person to both, filter the gallery and rename a
+   group. Restart the app and verify names, memberships and primary portraits.
+5. Export a new backup and restore it on a test/spare camera, then verify all
+   references and group memberships. Keep the original backup until validated.
+6. Confirm native video and settings/enrollment writes continue to work. Observe
+   the app's CPU/load and actual detection quality in the intended scene.
+
+---
+
+# Historical version 0.2.3 — write-session compatibility — 2026-12-10
 
 ## Hardware report and reproduced failure modes
 

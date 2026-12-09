@@ -1,4 +1,4 @@
-# Camera GUI guide — version 0.2
+# Camera GUI guide — version 0.2.4
 
 ## Open the application
 
@@ -16,8 +16,9 @@ After the update, open **People** and verify the migrated names and reference
 template counts before registering anyone again. Legacy galleries contain
 templates without portrait images, so initials instead of a portrait are
 expected until you add a GUI reference. An absent portrait alone does not mean
-the original templates were lost. Add new captures to the existing person as
-described below; creating the same name again is rejected.
+the original templates were lost. Open **Manage** on that person and upload a
+clear portrait, or add a new capture to the existing person. Creating the same
+name again is rejected.
 
 The UI and inference run on the camera. No internet connection or external web
 assets are needed for the interface. An external endpoint is contacted only if
@@ -74,7 +75,7 @@ still update at the analysis rate.
 6. Test a second person who is not enrolled, and test looking away or moving out
    of frame. Poor quality must remain distinguishable from an evaluated Unknown.
 
-Captures update at the configured interval, not for every video frame. Enrollment
+Captures pass the clear-face policy below before they are saved. Enrollment
 uses the embedding extracted from the source image when the capture was made;
 it does not re-extract an embedding from the compressed UI thumbnail.
 
@@ -85,13 +86,35 @@ identification; the application cannot know that a user-supplied label is correc
 ## People and backups
 
 **People** lists the name, number of reference templates and a reference portrait.
-You can add references, rename or delete a person. Deleting the person removes
+Open **Manage** to edit the name, group memberships and reference collection.
+Choose a JPEG, PNG or WebP photo in the upload area, review the preview and add it
+to that person. The browser normalizes the upload to a bounded JPEG; the camera
+must detect exactly one usable face and extract its SFace reference before the
+photo is saved. A failed upload leaves the existing profile unchanged. Uploading
+may briefly pause analysis while the camera shares its CPU budget; native live
+video remains independent.
+
+The uploaded reference becomes the profile photo. You can choose another saved
+reference as the primary photo, or remove an individual reference. Legacy
+embedding-only references are listed without invented portraits. At least one
+reference must remain; use **Delete person** to remove the entire identity.
+Each person can have up to 20 references, with a total of 500 across 100 people.
+
+Use **Manage groups** in Registered people to create, rename or delete named
+groups such as **Employees**, **Authorized** or **Suspects**. Membership is set
+by you in each person's profile; a person can belong to several groups. Use the
+group filter to browse a subset of people. Deleting a group removes its
+memberships and leaves the people and their reference images in place. Groups
+organize the gallery; they do not automatically judge or assign a person's role.
+
+Deleting a person removes
 its active templates and enrolled portraits. Historical capture/event records
 are separate observations and retain their original labels until their own
 expiry or explicit clearing.
 
-**Export gallery** creates a private JSON backup of names, templates and all GUI
-enrollment reference images. **Import gallery** validates the model and data,
+**Export gallery** creates a private JSON backup of names, groups, memberships,
+primary portraits, templates and all GUI enrollment reference images.
+**Import gallery** validates the model and data,
 then replaces the current gallery after confirmation. Legacy schema-1 galleries
 from the Python enrollment tool are supported without portraits.
 
@@ -116,6 +139,36 @@ uninstallation, a factory reset or storage failure.
 | Consecutive observations | 2 | Current accepted outcomes required before recognition/unknown events |
 | Event cooldown | 10 seconds | Minimum interval per track between identity events |
 | Capture interval | 5 seconds | Minimum interval per track for saved face crops |
+
+## Clear face capture policy
+
+Version 0.2.4 checks quality before writing history. A low-quality or unevaluated
+face can still appear in live diagnostics, but no new history JPEG is saved for
+it. Five-landmark consistency, clipping and severe face-turn/tilt checks reject
+unsuitable crops before encoding them. These are quality heuristics, not a
+guarantee that every accepted crop is a useful portrait in every scene.
+
+| Capture setting | Default | Purpose |
+| --- | --- | --- |
+| Minimum capture detection score | 0.90 | Stronger face-candidate score for saved history |
+| Minimum capture face size | 100 px | Minimum source width and height |
+| Minimum capture eye distance | 32 px | Sufficient facial detail between the eyes |
+| Minimum capture sharpness | 60 | Reject soft crops using normalized Laplacian variance |
+| Qualifying observations | 3 | Select the best crop from consecutive qualified observations |
+| Duplicate suppression window | 30 seconds | Reduce repeated saves for a known person or a very similar unknown embedding, even if a short-lived track changes |
+
+Capture thresholds apply in addition to the recognition quality checks; the
+stricter value wins. The duplicate cache is bounded, and unknown-face suppression
+is deliberately conservative. It is not a persistent visitor identity system.
+Two different registered people are not merged just because they appear close
+together. The profile-upload path uses these same quality thresholds, without
+requiring a temporal sequence for a single uploaded photograph.
+
+New capture settings receive these defaults when upgrading an existing 0.2.3
+installation. Existing recognition thresholds, stored people, settings and
+history are preserved. Previously saved poor crops remain in the history until
+normal FIFO eviction or your explicit deletion. **Clear history** deletes
+capture history after confirmation; registered reference images are separate.
 
 The sharpness measure has no percentage interpretation. Pose, exposure, blur,
 landmark accuracy and distance all affect comparisons. Move closer or improve
