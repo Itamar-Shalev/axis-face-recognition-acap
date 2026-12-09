@@ -8,6 +8,8 @@
     snapshot: null, connected: false, failures: 0, pollTimer: null,
     polling: false, repoll: false, view: 'live', captureFilter: 'all',
     selected: new Set(), enrollIds: [], personId: null, settingsDirty: false,
+    profileWorking: false, profileDirty: false, photoGeneration: 0, photoUpload: null,
+    groupEditId: null, groupsWorking: false,
     savedSettings: {}, frameLoading: false, requestedFrame: null,
     displayedSeq: null, frameUrl: null, frameGeneration: 0, frameController: null, lastFrameReceived: 0,
     lastReceived: 0, renderKeys: {}, confirmAction: null,
@@ -26,6 +28,12 @@
     ['recognition-fields', 'min_face_pixels', 'Minimum face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels. Small faces lose useful detail.'],
     ['recognition-fields', 'min_eye_distance', 'Minimum eye spacing', 'number', 8, 160, 1, 'Minimum distance between detected eyes in analysis-image pixels.'],
     ['recognition-fields', 'min_blur', 'Minimum sharpness', 'number', 0, 1000, 1, 'Laplacian variance on a normalized 128 px grayscale face. Higher is sharper; this value is not a percentage.'],
+    ['capture-quality-fields', 'capture_min_detection_score', 'Capture detection score', 'number', 0.5, 0.99, 0.01, 'Minimum detector score for saved history. A higher value saves fewer uncertain detections. Recognition quality checks must also pass.'],
+    ['capture-quality-fields', 'capture_min_face_pixels', 'Capture face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels for a saved capture. Larger faces retain more detail.'],
+    ['capture-quality-fields', 'capture_min_eye_distance', 'Capture eye spacing', 'number', 8, 160, 1, 'Minimum distance between the eyes in analysis-image pixels. Helps exclude distant or heavily turned faces.'],
+    ['capture-quality-fields', 'capture_min_sharpness', 'Capture sharpness', 'number', 0, 1000, 1, 'Minimum sharpness for saved history. Higher values reject more blurred images; this is a sharpness measure, not a percentage.'],
+    ['capture-quality-fields', 'capture_confirm_frames', 'Clear observations before saving', 'number', 1, 10, 1, 'The best frame from this many consecutive qualifying observations is selected for the capture.'],
+    ['capture-quality-fields', 'capture_duplicate_seconds', 'Repeat capture cooldown', 'number', 0, 3600, 1, 'Minimum seconds between similar saved faces, including after brief tracking interruptions. Different people can still be saved. Set 0 to turn off this extra suppression.'],
     ['retention-fields', 'capture_interval_seconds', 'Capture interval per track', 'number', 2, 3600, 1, 'Minimum seconds between saved captures of the same tracked face.'],
     ['retention-fields', 'retention_days', 'Keep capture history for', 'number', 1, 90, 1, 'Maximum age in days. The oldest captures may be removed sooner when a capacity limit is reached.'],
     ['retention-fields', 'max_captures', 'Maximum saved captures', 'number', 50, 10000, 1, 'Oldest captures are removed first when the count limit is reached.'],
@@ -555,6 +563,8 @@
       image_blurred: 'The face is blurred. Check focus, lighting, and motion.',
       face_clipped: 'The face extends outside the image. Keep the whole face in view.',
       landmarks_clipped: 'Facial landmarks extend outside the image. Keep the whole face in view.',
+      invalid_landmarks: 'The detected facial landmarks are inconsistent. Choose a clear photo with the whole face visible.',
+      face_not_frontal: 'The face is too far turned. Look more directly toward the camera.',
       processing_limit: 'This face exceeded the comparison limit for that frame. Choose another capture or increase Faces compared per analysis frame.',
       alignment_failed: 'The face could not be aligned for comparison. Choose a clear, more frontal capture.',
       recognition_disabled: 'Identity comparison was unavailable when this face was captured.',
@@ -749,12 +759,20 @@
     const visibleIds = new Set(snapshot.captures.map((capture) => String(capture.id)));
     for (const selected of state.selected) if (!visibleIds.has(selected)) state.selected.delete(selected);
     if (changed('captures', snapshot.captures)) { renderCaptures(); renderRecent(); renderEvents(); }
-    if (changed('people', snapshot.people)) renderPeople();
+    if (changed('people', [snapshot.people, snapshot.groups || []])) {
+      renderGroupFilter(); renderPeople();
+      if ($('groups-dialog').open && !state.groupsWorking) renderGroups();
+      if ($('person-dialog').open && !state.profileWorking) renderProfile(false);
+    }
+    onlineButton($('manage-groups'));
     if (changed('events', snapshot.events)) renderEvents();
     if (changed('integrations', [snapshot.integrations, snapshot.settings.axis_events_enabled, snapshot.settings.webhook_enabled])) renderIntegrations();
     if (!state.settingsDirty && changed('settings', snapshot.settings)) fillSettings(snapshot.settings);
     const total = status.captures_count ?? snapshot.captures.length;
     $('capture-storage').textContent = 'Newest ' + snapshot.captures.length + ' of ' + integer(total) + ' captures · ' + bytes(status.storage_bytes) + ' / ' + bytes(status.storage_limit_bytes) + ' · up to ' + snapshot.settings.retention_days + ' days';
+    const policy = status.capture_policy;
+    $('capture-policy-summary').hidden = !policy;
+    if (policy) $('capture-policy-summary').textContent = 'Clear captures only · Since app start: ' + integer(policy.saved) + ' saved, ' + integer(policy.quality_rejected) + ' observations rejected for quality, ' + integer(policy.duplicates_suppressed) + ' repeats suppressed. Earlier history is retained.';
     onlineButton($('clear-captures'), !total);
     onlineButton($('clear-events'), !snapshot.events.length);
     onlineButton($('export-events'), !snapshot.events.length);
@@ -950,22 +968,28 @@
   function renderPeople() {
     const people = state.snapshot?.people || [];
     const query = $('people-search').value.trim().toLocaleLowerCase();
-    const shown = people.filter((person) => String(person.name || '').toLocaleLowerCase().includes(query));
+    const shown = filterPeople(people, query, $('people-group-filter').value);
     $('people-summary').textContent = integer(people.length) + ' people · ' + integer(people.reduce((total, person) => total + (Number(person.templates) || 0), 0)) + ' references';
-    if (!shown.length) { emptyState($('people-grid'), 'people', people.length ? 'No matching people' : 'No one registered yet', people.length ? 'Try another name.' : 'Register a clear face from Face captures to create your first person.'); return; }
+    if (!shown.length) { emptyState($('people-grid'), 'people', people.length ? 'No matching people' : 'No one registered yet', people.length ? 'Try another name or group.' : 'Register a clear face from Face captures to create your first person.'); return; }
     const fragment = document.createDocumentFragment();
     for (const person of shown) {
       const card = node('article', 'person-card');
       const heading = node('div', 'person-card-top');
       const avatar = node('div', 'person-avatar', String(person.name || '?').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toLocaleUpperCase());
-      if (person.portrait_url) { const portrait = image('portrait', person.id, 'Reference portrait for ' + person.name); portrait.addEventListener('error', () => portrait.remove(), {once: true}); avatar.append(portrait); }
+      const primary = primaryReference(person);
+      if (primary || person.portrait_url) { const portrait = image(primary ? 'reference' : 'portrait', primary ? primary.id : person.id, 'Reference portrait for ' + person.name); portrait.addEventListener('error', () => portrait.remove(), {once: true}); avatar.append(portrait); }
       const title = node('div'); title.append(node('h3', '', person.name || 'Unnamed person'), node('p', 'muted', integer(person.templates) + ' saved reference' + (person.templates === 1 ? '' : 's')));
       heading.append(avatar, title);
       const footer = node('div', 'person-card-bottom');
       footer.append(node('span', 'muted small', person.created_at ? 'Added ' + time(person.created_at, true) : 'Stored on this camera'));
       const manage = onlineButton(node('button', 'button secondary', 'Manage')); manage.type = 'button'; manage.setAttribute('aria-label', 'Manage ' + person.name); manage.addEventListener('click', () => openPerson(person.id)); footer.append(manage);
       manage.dataset.focusKey = 'manage-' + person.id;
-      card.append(heading, footer); fragment.append(card);
+      card.append(heading);
+      const labels = node('div', 'person-group-tags');
+      const groups = (state.snapshot.groups || []).filter((group) => (person.group_ids || []).includes(group.id));
+      if (groups.length) for (const group of groups) labels.append(node('span', 'group-tag', group.name));
+      else labels.append(node('span', 'ungrouped-label', 'Ungrouped'));
+      card.append(labels, footer); fragment.append(card);
     }
     replaceList($('people-grid'), fragment);
   }
@@ -1126,7 +1150,7 @@
     if (capture.person_id && state.snapshot.people.some((person) => person.id === capture.person_id)) { $('enroll-mode').value = 'existing'; $('enroll-person').value = capture.person_id; }
     const unsuitable = captures.filter((item) => !eligible(item));
     $('enroll-quality').hidden = !unsuitable.length;
-    $('enroll-quality').textContent = unsuitable.length ? 'Cannot save this selection as a reference. ' + [...new Set(unsuitable.flatMap(enrollmentReasons))].join(' ') + ' Quality-check captures are kept in history but do not contain an enrollment template.' : '';
+    $('enroll-quality').textContent = unsuitable.length ? 'Cannot save this selection as a reference. ' + [...new Set(unsuitable.flatMap(enrollmentReasons))].join(' ') + ' Older quality-check captures may still be in history; they cannot be used for enrollment.' : '';
     onlineButton($('enroll-submit'), !!unsuitable.length);
     setError('enroll-error', ''); updateEnrollMode(); $('enroll-dialog').showModal();
   }
@@ -1160,15 +1184,256 @@
     }, 'enroll-error');
   }
 
-  function openPerson(id) {
-    const person = state.snapshot.people.find((item) => item.id === id);
-    if (!person) return;
-    state.personId = id; $('person-name').value = person.name;
-    $('person-detail').textContent = integer(person.templates) + ' reference' + (person.templates === 1 ? '' : 's') + ' stored. Add references by selecting another face capture and choosing this person.';
-    $('person-references').replaceChildren();
-    if (person.portrait_url) $('person-references').append(image('portrait', person.id, 'Saved portrait for ' + person.name));
-    onlineButton($('delete-person')); onlineButton($('rename-person')); setError('person-error', ''); $('person-dialog').showModal();
+  // BEGIN PEOPLE HELPERS
+  function filterPeople(people, query, groupId) {
+    const search = String(query || '').trim().toLocaleLowerCase();
+    return people.filter((person) => String(person.name || '').toLocaleLowerCase().includes(search) &&
+      (!groupId || (groupId === 'ungrouped' ? !(person.group_ids || []).length : (person.group_ids || []).includes(groupId))));
   }
+
+  function primaryReference(person) {
+    return (person.references || []).find((reference) => reference.primary && reference.has_image) ||
+      (person.references || []).find((reference) => reference.has_image) || null;
+  }
+
+  function profilePayload(id, name, groupIds, availableGroups) {
+    const displayName = String(name || '').trim();
+    if (!displayName) throw new Error('Enter the person’s name.');
+    if (displayName.length > 96 || /[\x00-\x1f\x7f]/.test(displayName)) throw new Error('Use a display name of 1 to 96 characters without control characters.');
+    const existing = new Set(availableGroups.map((group) => group.id));
+    const selected = [...new Set(groupIds)];
+    if (selected.some((group) => !existing.has(group))) throw new Error('A selected group no longer exists. Review the person’s groups and try again.');
+    return {id, name: displayName, group_ids: selected};
+  }
+
+  async function prepareReferencePhoto(file) {
+    const supportedMime = /^image\/(jpeg|png|webp)$/i.test(file?.type || '');
+    const supportedName = /\.(jpe?g|png|webp)$/i.test(file?.name || '');
+    if (!file || (!supportedMime && (file.type || !supportedName))) throw new Error('Choose a JPEG, PNG, or WebP photo.');
+    if (!Number.isFinite(file.size) || file.size <= 0 || file.size > 12 * 1024 * 1024) throw new Error('Choose a photo smaller than 12 MiB.');
+    let bitmap;
+    try { bitmap = await createImageBitmap(file, {imageOrientation: 'from-image'}); }
+    catch (_) { throw new Error('This photo could not be opened. Save it as a JPEG or PNG and try again.'); }
+    try {
+      if (!Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height) || bitmap.width < 64 || bitmap.height < 64 || bitmap.width * bitmap.height > 40000000) {
+        throw new Error('Choose a photo at least 64 × 64 pixels and no larger than 40 megapixels.');
+      }
+      const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('This browser cannot prepare the photo. Try an up-to-date browser.');
+      context.fillStyle = '#ffffff'; context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const encode = (quality) => new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      let blob = await encode(0.92);
+      if (blob && blob.size > 2 * 1024 * 1024) blob = await encode(0.82);
+      if (!blob || blob.type !== 'image/jpeg' || !blob.size || blob.size > 2 * 1024 * 1024) throw new Error('This photo is too large to upload. Choose a smaller photo.');
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      return {blob, image_base64: btoa(binary), width: canvas.width, height: canvas.height};
+    } finally { bitmap.close(); }
+  }
+  // END PEOPLE HELPERS
+
+  // BEGIN PEOPLE CONTROLS
+  function renderGroupFilter() {
+    const filter = $('people-group-filter'); const previous = filter.value;
+    const options = [['', 'All groups'], ['ungrouped', 'Ungrouped'], ...(state.snapshot?.groups || []).map((group) => [group.id, group.name])];
+    filter.replaceChildren(...options.map(([id, name]) => { const option = node('option', '', name); option.value = id; return option; }));
+    filter.value = options.some(([id]) => id === previous) ? previous : '';
+  }
+
+  function currentPerson() { return state.snapshot?.people.find((item) => item.id === state.personId); }
+
+  function applyPeopleMutation(result) {
+    if (!state.snapshot) return;
+    if (Array.isArray(result.people)) state.snapshot.people = result.people;
+    if (Array.isArray(result.groups)) state.snapshot.groups = result.groups;
+    delete state.renderKeys.people;
+    renderGroupFilter(); renderPeople();
+    if ($('groups-dialog').open) renderGroups();
+    if ($('person-dialog').open) renderProfile(false);
+    requestRefresh();
+  }
+
+  function clearPhotoSelection() {
+    state.photoGeneration += 1;
+    if (state.photoUpload?.url) URL.revokeObjectURL(state.photoUpload.url);
+    state.photoUpload = null;
+    $('photo-upload-preview').removeAttribute('src'); $('photo-upload-preview').hidden = true;
+    $('photo-upload-panel').hidden = true; $('person-photo-file').value = '';
+    onlineButton($('person-upload-photo'), true);
+  }
+
+  function syncProfileControls() {
+    const person = currentPerson();
+    const unavailable = state.profileWorking || !person;
+    $('person-dialog').setAttribute('aria-busy', String(state.profileWorking));
+    $('person-dialog').querySelectorAll('button').forEach((button) => {
+      if (button.hasAttribute('data-close-dialog') || button.id === 'person-cancel-photo') button.disabled = state.profileWorking;
+      else onlineButton(button, unavailable || button.dataset.profileUnavailable === 'true');
+    });
+    $('person-dialog').querySelectorAll('input').forEach((input) => { input.disabled = unavailable || !state.connected; });
+    onlineButton($('person-add-photo'), unavailable || Number(person?.templates) >= 20);
+    onlineButton($('person-upload-photo'), unavailable || !state.photoUpload || Number(person?.templates) >= 20);
+  }
+
+  function renderProfile(resetFields) {
+    const person = currentPerson();
+    if (!person) { setError('person-error', 'This person is no longer registered. Close this profile and refresh the people list.'); syncProfileControls(); return; }
+    const selected = resetFields ? new Set(person.group_ids || []) : new Set([...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value));
+    if (resetFields) { $('person-name').value = person.name; state.profileDirty = false; }
+    $('person-title').textContent = person.name;
+    $('person-detail').textContent = integer(person.templates) + ' of 20 reference slots used. Add a photo or select another face capture to improve this person’s references.';
+    const primary = primaryReference(person);
+    $('person-portrait').replaceChildren();
+    if (primary || person.portrait_url) $('person-portrait').append(image(primary ? 'reference' : 'portrait', primary ? primary.id : person.id, 'Profile photo for ' + person.name));
+    else $('person-portrait').append(icon('face'), node('span', '', 'No profile photo'), node('small', '', 'Add a photo below'));
+    const groups = state.snapshot.groups || [];
+    const choices = groups.map((group) => {
+      const label = node('label', 'group-choice'); const input = node('input');
+      input.type = 'checkbox'; input.value = group.id; input.checked = selected.has(group.id);
+      input.addEventListener('change', () => { state.profileDirty = true; });
+      label.append(input, node('span', '', group.name)); return label;
+    });
+    $('person-groups').replaceChildren(...(choices.length ? choices : [node('span', 'muted small', 'No groups yet. Create one to organize people.')]));
+    const refs = person.references || [];
+    const fragment = document.createDocumentFragment();
+    for (const reference of refs) {
+      const card = node('article', 'reference-card');
+      const photo = node('div', 'reference-photo');
+      if (reference.has_image) photo.append(image('reference', reference.id, 'Saved reference for ' + person.name));
+      else photo.append(icon('face'), node('span', '', 'Imported reference'), node('small', '', 'Original photo not stored'));
+      const caption = node('div', 'reference-caption');
+      caption.append(node('span', reference.primary ? 'reference-primary' : 'muted small', reference.primary ? 'Profile photo' : reference.has_image ? 'Recognition reference' : 'Recognition reference only'));
+      const actions = node('div', 'reference-actions');
+      if (reference.has_image && !reference.primary) {
+        const primaryButton = node('button', 'button secondary', 'Use as profile'); primaryButton.type = 'button';
+        primaryButton.setAttribute('aria-label', 'Use this reference as profile photo for ' + person.name);
+        primaryButton.addEventListener('click', () => profileWork(primaryButton, async () => {
+          applyPeopleMutation(await api('person_reference_primary', {person_id: person.id, reference_id: reference.id})); toast('Profile photo updated.');
+        }));
+        actions.append(primaryButton);
+      }
+      const remove = node('button', 'icon-button', ''); remove.type = 'button'; remove.append(icon('trash'));
+      remove.title = person.templates <= 1 ? 'Keep at least one recognition reference' : 'Remove this reference';
+      remove.setAttribute('aria-label', remove.title); remove.dataset.profileUnavailable = person.templates <= 1 ? 'true' : 'false';
+      remove.addEventListener('click', () => confirm('Remove recognition reference?', 'Remove this saved reference from ' + person.name + '? It will no longer be used for face comparison. The person and their other references will remain.', 'Remove reference', async () => {
+        const result = await api('person_reference_delete', {person_id: person.id, reference_id: reference.id});
+        applyPeopleMutation(result); toast('Reference removed.');
+      }));
+      actions.append(remove); caption.append(actions); card.append(photo, caption); fragment.append(card);
+    }
+    if (!refs.length) fragment.append(node('p', 'muted small', 'This person has saved recognition data. Add a photo to show a profile portrait.'));
+    $('person-references').replaceChildren(fragment);
+    syncProfileControls();
+  }
+
+  function openPerson(id) {
+    if (!state.snapshot?.people.some((item) => item.id === id)) return;
+    clearPhotoSelection(); state.personId = id; state.profileWorking = false; state.profileDirty = false;
+    setError('person-error', ''); renderProfile(true); $('person-dialog').showModal();
+  }
+
+  async function profileWork(button, work) {
+    if (state.profileWorking || !state.connected || !currentPerson()) return;
+    state.profileWorking = true; syncProfileControls();
+    try { await busy(button, work, 'person-error'); }
+    finally { state.profileWorking = false; syncProfileControls(); }
+  }
+
+  async function selectPersonPhoto(event) {
+    const file = event.target.files[0]; event.target.value = ''; if (!file || !currentPerson()) return;
+    clearPhotoSelection(); setError('person-error', '');
+    const generation = state.photoGeneration; const personId = state.personId;
+    $('photo-upload-panel').hidden = false; $('photo-upload-title').textContent = 'Preparing photo…';
+    $('photo-upload-detail').textContent = 'Opening the selected image.';
+    try {
+      const prepared = await prepareReferencePhoto(file);
+      if (generation !== state.photoGeneration || personId !== state.personId || !$('person-dialog').open) return;
+      const url = URL.createObjectURL(prepared.blob); state.photoUpload = {...prepared, url};
+      $('photo-upload-preview').src = url; $('photo-upload-preview').hidden = false;
+      $('photo-upload-title').textContent = 'Ready to add for ' + currentPerson().name;
+      $('photo-upload-detail').textContent = prepared.width + ' × ' + prepared.height + ' pixels · The accepted photo becomes the profile photo.';
+      syncProfileControls();
+    } catch (error) {
+      if (generation !== state.photoGeneration) return;
+      clearPhotoSelection(); setError('person-error', error.message);
+    }
+  }
+
+  async function uploadPersonPhoto() {
+    if (!state.photoUpload) return;
+    const personId = state.personId; const imageBase64 = state.photoUpload.image_base64;
+    await profileWork($('person-upload-photo'), async () => {
+      $('photo-upload-title').textContent = 'Checking and adding photo…';
+      $('photo-upload-detail').textContent = 'The camera is checking face quality and creating the reference. This can take several seconds.';
+      try {
+        const result = await api('person_upload', {person_id: personId, image_base64: imageBase64});
+        clearPhotoSelection(); applyPeopleMutation(result); toast('Reference photo added. Future observations will use this reference.');
+      } catch (error) { $('photo-upload-title').textContent = 'Photo was not confirmed'; $('photo-upload-detail').textContent = 'Review the message below before trying again.'; throw error; }
+    });
+  }
+
+  async function savePerson(event) {
+    event.preventDefault(); if (!$('person-form').reportValidity()) return;
+    await profileWork($('rename-person'), async () => {
+      const payload = profilePayload(state.personId, $('person-name').value,
+        [...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value), state.snapshot.groups || []);
+      applyPeopleMutation(await api('person_update', payload)); renderProfile(true); toast('Profile saved.');
+    });
+  }
+
+  function resetGroupEditor() {
+    state.groupEditId = null; $('group-name').value = ''; $('group-name-label').textContent = 'New group name';
+    $('group-save').textContent = 'Create group'; $('group-cancel-edit').hidden = true; setError('groups-error', '');
+  }
+
+  function syncGroupControls() {
+    $('groups-dialog').setAttribute('aria-busy', String(state.groupsWorking));
+    $('groups-dialog').querySelectorAll('button').forEach((button) => {
+      if (button.hasAttribute('data-close-dialog')) button.disabled = state.groupsWorking;
+      else onlineButton(button, state.groupsWorking || (!state.groupEditId && button.id === 'group-save' && (state.snapshot?.groups || []).length >= 50));
+    });
+    $('group-name').disabled = state.groupsWorking || !state.connected;
+  }
+
+  function renderGroups() {
+    const groups = state.snapshot?.groups || []; const fragment = document.createDocumentFragment();
+    if (!groups.length) fragment.append(node('p', 'muted groups-empty', 'No groups yet. Create your first group above.'));
+    for (const group of groups) {
+      const row = node('article', 'group-row'); const description = node('div', 'group-row-description');
+      const members = Number(group.member_count) || 0;
+      description.append(node('h3', '', group.name), node('span', 'muted small', integer(members) + ' ' + (members === 1 ? 'person' : 'people')));
+      const actions = node('div', 'toolbar-actions');
+      const rename = node('button', 'button secondary', 'Rename'); rename.type = 'button'; rename.setAttribute('aria-label', 'Rename group ' + group.name);
+      rename.addEventListener('click', () => { state.groupEditId = group.id; $('group-name').value = group.name; $('group-name-label').textContent = 'Group name'; $('group-save').textContent = 'Save group'; $('group-cancel-edit').hidden = false; setError('groups-error', ''); syncGroupControls(); $('group-name').focus(); });
+      const remove = node('button', 'icon-button'); remove.type = 'button'; remove.append(icon('trash')); remove.setAttribute('aria-label', 'Delete group ' + group.name);
+      remove.addEventListener('click', () => confirm('Delete group?', 'Delete the group “' + group.name + '” and remove it from its members? Registered people and all their photos will remain.', 'Delete group', async () => {
+        applyPeopleMutation(await api('group_delete', {id: group.id}));
+        if (state.groupEditId === group.id) resetGroupEditor(); syncGroupControls(); toast('Group deleted. Registered people are unchanged.');
+      }));
+      actions.append(rename, remove); row.append(description, actions); fragment.append(row);
+    }
+    $('groups-list').replaceChildren(fragment); syncGroupControls();
+  }
+
+  function openGroups() { resetGroupEditor(); renderGroups(); $('groups-dialog').showModal(); }
+
+  async function saveGroup(event) {
+    event.preventDefault(); if (state.groupsWorking || !$('group-form').reportValidity() || !state.connected) return;
+    const name = $('group-name').value.trim(); const editId = state.groupEditId;
+    state.groupsWorking = true; syncGroupControls();
+    try { await busy($('group-save'), async () => {
+      if (!name) throw new Error('Enter a group name.');
+      const payload = {name}; if (editId) payload.id = editId;
+      applyPeopleMutation(await api('group_save', payload)); resetGroupEditor(); toast(editId ? 'Group renamed.' : 'Group created. Assign people from their profile.');
+    }, 'groups-error'); } finally { state.groupsWorking = false; syncGroupControls(); }
+  }
+  // END PEOPLE CONTROLS
 
   function confirm(title, message, label, action, kind = 'danger') {
     $('confirm-title').textContent = title; $('confirm-message').textContent = message; $('confirm-submit').textContent = label;
@@ -1236,6 +1501,11 @@
       renderCaptures();
     }));
     $('people-search').addEventListener('input', renderPeople);
+    $('people-group-filter').addEventListener('change', renderPeople);
+    $('manage-groups').addEventListener('click', openGroups);
+    $('profile-manage-groups').addEventListener('click', openGroups);
+    $('group-form').addEventListener('submit', saveGroup);
+    $('group-cancel-edit').addEventListener('click', () => { resetGroupEditor(); syncGroupControls(); });
     $('register-selected').addEventListener('click', () => openEnrollment([...state.selected]));
     $('clear-selection').addEventListener('click', () => { state.selected.clear(); renderCaptures(); updateSelection(); });
     $('clear-captures').addEventListener('click', () => confirm('Clear capture history?', 'This deletes the camera’s saved face captures. Registered people and their saved references remain available.', 'Clear captures', async () => { await api('captures_clear', {}); state.selected.clear(); requestRefresh(); toast('Capture history cleared.'); }));
@@ -1246,13 +1516,15 @@
     $('gallery-file').addEventListener('change', importGallery);
     $('enroll-mode').addEventListener('change', updateEnrollMode);
     $('enroll-form').addEventListener('submit', enroll);
-    $('person-form').addEventListener('submit', (event) => {
-      event.preventDefault(); if (!$('person-form').reportValidity()) return;
-      busy($('rename-person'), async () => {
-        const name = $('person-name').value.trim(); if (!name) throw new Error('Enter the person’s name.');
-        await api('person_update', {id: state.personId, name}); $('person-dialog').close(); toast('Person name updated.'); requestRefresh();
-      }, 'person-error');
-    });
+    $('person-form').addEventListener('submit', savePerson);
+    $('person-name').addEventListener('input', () => { state.profileDirty = true; });
+    $('person-add-photo').addEventListener('click', () => $('person-photo-file').click());
+    $('person-photo-file').addEventListener('change', selectPersonPhoto);
+    $('person-upload-photo').addEventListener('click', uploadPersonPhoto);
+    $('person-cancel-photo').addEventListener('click', clearPhotoSelection);
+    $('person-dialog').addEventListener('cancel', (event) => { if (state.profileWorking) event.preventDefault(); });
+    $('groups-dialog').addEventListener('cancel', (event) => { if (state.groupsWorking) event.preventDefault(); });
+    $('person-dialog').addEventListener('close', () => { clearPhotoSelection(); state.profileDirty = false; });
     $('delete-person').addEventListener('click', () => {
       const id = state.personId; const person = state.snapshot.people.find((item) => item.id === id);
       confirm('Delete registered person?', 'Delete ' + (person?.name || 'this person') + ' and all of their references? Future observations will no longer match this entry.', 'Delete person', async () => { await api('person_delete', {id}); $('person-dialog').close(); toast('Person and references deleted.'); requestRefresh(); });
@@ -1261,7 +1533,7 @@
     $('confirm-submit').addEventListener('click', confirmSubmit);
     $('settings-form').addEventListener('submit', saveSettings);
     $('discard-settings').addEventListener('click', () => { if (state.snapshot) fillSettings(state.snapshot.settings); });
-    window.addEventListener('beforeunload', (event) => { if (state.settingsDirty) { event.preventDefault(); event.returnValue = ''; } });
+    window.addEventListener('beforeunload', (event) => { if (state.settingsDirty || state.profileDirty) { event.preventDefault(); event.returnValue = ''; } });
   }
 
   buildSettings(); bind(); navigate(); poll();
