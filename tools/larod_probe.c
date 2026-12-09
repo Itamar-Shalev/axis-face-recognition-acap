@@ -2,7 +2,7 @@
  *
  * Build inside the ACAP SDK environment:
  *   $CC -std=c11 -O2 -Wall -Wextra tools/larod_probe.c \
- *       $(pkg-config --cflags --libs larod) -o larod_probe
+ *       $LDFLAGS $(pkg-config --cflags --libs liblarod) -o larod_probe
  *
  * No arguments: enumerate accessible devices only.
  * Explicit benchmark: ./larod_probe a9-dlpu-tflite candidate.tflite 30
