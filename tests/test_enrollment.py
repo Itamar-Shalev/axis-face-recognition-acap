@@ -22,6 +22,95 @@ def sample_gallery():
 
 
 class EnrollmentTests(unittest.TestCase):
+    @staticmethod
+    def profile_gallery():
+        data = sample_gallery()
+        group_id = "g" + "1" * 32
+        photo_id = "r" + "2" * 32
+        person = data["people"][0]
+        person.update({"id": "p" + "3" * 32, "group_ids": [group_id],
+                       "reference_images": [photo_id],
+                       "references": [{"id": photo_id, "image_id": photo_id}],
+                       "primary_reference_id": photo_id, "created_at": "2026-12-10T00:00:00Z"})
+        data["groups"] = [{"id": group_id, "name": "Employees"}]
+        return data
+
+    def test_cli_append_preserves_gui_profiles_and_groups(self):
+        data = self.profile_gallery()
+        before = copy.deepcopy(data)
+        person = data["people"][0]
+        enroll.update_person_templates(person, [[0.0, 1.0, 0.0]], replace=False)
+        self.assertEqual(person["templates"], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        self.assertEqual(person["references"][0], before["people"][0]["references"][0])
+        self.assertTrue(enroll.valid_identifier(person["references"][1]["id"], "r"))
+        self.assertEqual(person["references"][1]["image_id"], "")
+        for field in ("id", "name", "primary_reference_id", "group_ids", "reference_images", "created_at"):
+            self.assertEqual(person[field], before["people"][0][field])
+        self.assertEqual(data["groups"], before["groups"])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "profile.json"
+            enroll.save_gallery(path, data)
+            self.assertEqual(enroll.load_gallery(path), data)
+
+    def test_cli_replace_clears_replaced_photos_but_keeps_profile_memberships(self):
+        data = self.profile_gallery()
+        person = data["people"][0]
+        before = copy.deepcopy(person)
+        enroll.update_person_templates(person, [[0.0, 0.0, 1.0]], replace=True)
+        self.assertEqual(person["templates"], [[0.0, 0.0, 1.0]])
+        self.assertEqual(person["reference_images"], [])
+        self.assertEqual(person["primary_reference_id"], "")
+        self.assertEqual(len(person["references"]), 1)
+        self.assertEqual(person["references"][0]["image_id"], "")
+        for field in ("id", "name", "group_ids", "created_at"):
+            self.assertEqual(person[field], before[field])
+        enroll.validate_gallery(data)
+
+    def test_cli_append_migrates_old_gui_suffix_before_adding_imageless_template(self):
+        data = self.profile_gallery()
+        person = data["people"][0]
+        person["templates"].insert(0, [0.0, 1.0, 0.0])
+        del person["references"]
+        del person["primary_reference_id"]
+        photo = person["reference_images"][0]
+        enroll.update_person_templates(person, [[0.0, 0.0, 1.0]], replace=False)
+        self.assertEqual([ref["image_id"] for ref in person["references"]], ["", photo, ""])
+        self.assertEqual(person["primary_reference_id"], photo)
+        self.assertEqual(person["templates"], [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        enroll.validate_gallery(data)
+
+    def test_cli_profile_metadata_rejects_invalid_alignment_or_membership(self):
+        invalid_cases = []
+        data = self.profile_gallery()
+        data["people"][0]["references"] = []
+        invalid_cases.append(data)
+        data = self.profile_gallery()
+        data["people"][0]["references"] = None
+        invalid_cases.append(data)
+        data = self.profile_gallery()
+        data["people"][0]["primary_reference_id"] = "r" + "7" * 32
+        invalid_cases.append(data)
+        data = self.profile_gallery()
+        data["people"][0]["group_ids"] = ["g" + "7" * 32]
+        invalid_cases.append(data)
+        data = self.profile_gallery()
+        data["people"][0]["references"][0]["image_id"] = "../../other"
+        invalid_cases.append(data)
+        data = self.profile_gallery()
+        data["groups"].append({"id": "g" + "7" * 32, "name": "employees"})
+        invalid_cases.append(data)
+        for data in invalid_cases:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                enroll.validate_gallery(data)
+
+    def test_cli_reference_limit_does_not_partially_update_profile(self):
+        data = self.profile_gallery()
+        person = data["people"][0]
+        before = copy.deepcopy(person)
+        with self.assertRaises(ValueError):
+            enroll.update_person_templates(person, [[0.0, 1.0, 0.0]] * 20, replace=False)
+        self.assertEqual(person, before)
+
     def test_valid_gallery_round_trip_and_unicode(self):
         data = sample_gallery()
         data["people"][0]["name"] = "איתמר"
@@ -141,7 +230,7 @@ class EnrollmentTests(unittest.TestCase):
             import cv2
         except ImportError:
             self.skipTest("Optional OpenCV interoperability check; install enrollment requirements")
-        data = sample_gallery()
+        data = self.profile_gallery()
         data["people"][0]["name"] = "איתמר"
         serialized = json.dumps(data, ensure_ascii=False)
         storage = cv2.FileStorage(serialized, cv2.FILE_STORAGE_READ |
@@ -152,6 +241,8 @@ class EnrollmentTests(unittest.TestCase):
             person = storage.getNode("people").at(0)
             self.assertEqual(person.getNode("name").string(), "איתמר")
             self.assertEqual(person.getNode("templates").at(0).at(0).real(), 1.0)
+            self.assertEqual(person.getNode("references").at(0).getNode("id").string(), "r" + "2" * 32)
+            self.assertEqual(storage.getNode("groups").at(0).getNode("name").string(), "Employees")
         finally:
             storage.release()
 

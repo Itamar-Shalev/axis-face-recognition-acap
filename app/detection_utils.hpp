@@ -15,7 +15,7 @@ struct Config {
     std::string model = "model/face_detection_yunet_2023mar.onnx";
     std::string recognition_model = "model/face_recognition_sface_2021dec.onnx";
     std::string gallery = "localdata/gallery.json";
-    double fps = 3.0;
+    double fps = 15.0;
     float score = 0.8F;
     float nms = 0.3F;
     float match_threshold = 0.5F;

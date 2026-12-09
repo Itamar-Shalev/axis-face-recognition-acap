@@ -5,9 +5,11 @@
 #include "detection_utils.hpp"
 #include "event_dispatch.hpp"
 #include "http_api.hpp"
+#include "performance_utils.hpp"
 #include "third_party/json.hpp"
 
 #include <memory>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,7 @@ struct VisibleFace {
 // All client paths are generated IDs; no request supplies a filesystem path.
 class LabRuntime {
 public:
+    using UploadProcessor = std::function<FaceSample(const std::string&, const Json&)>;
     explicit LabRuntime(const std::string& data_directory, EventDispatcher& events);
     ~LabRuntime();
     LabRuntime(const LabRuntime&) = delete;
@@ -44,9 +47,13 @@ public:
 
     Json settings() const;
     EventConfig event_config() const;
+    // The processor decodes, detects and embeds one uploaded JPEG. It runs
+    // outside the runtime lock, and must never persist the original image.
+    void set_upload_processor(UploadProcessor processor);
     HttpResponse handle(const HttpRequest& request);
     std::vector<VisibleFace> publish_frame(std::vector<FaceSample> samples,
         std::string jpeg, int width, int height, double inference_ms);
+    void record_performance(const PerformanceSample& performance);
     void set_error(const std::string& error);
     void set_running(bool running);
     void reload_gallery();

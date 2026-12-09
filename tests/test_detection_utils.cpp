@@ -28,7 +28,7 @@ void rejects(std::initializer_list<std::string> args) {
 int main() {
     using namespace facelab;
     const auto defaults = parse_args({});
-    require(defaults.fps == 3.0 && close(defaults.score, 0.8F), "conservative defaults");
+    require(defaults.fps == 15.0 && close(defaults.score, 0.8F), "analysis target and detection defaults");
     const auto config = parse_args({"custom.onnx", "--fps", "5", "--score", "0.9",
                                    "--nms", "0.4", "--top-k", "250", "--gallery", "data.yml",
                                    "--recognition-model", "sface.onnx", "--match-threshold", "0.6"});

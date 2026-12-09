@@ -1,4 +1,197 @@
-# Version 0.2 validation — 2026-12-09
+# Version 0.2.4 — clear captures and people management — 2026-12-10
+
+## Evidence and scope
+
+The user confirmed that camera version 0.2.3 successfully saves registered
+people and settings. Their screenshots show a connected Q1728 with two people,
+six references and more than 500 captures. Many saved crops are explicitly
+marked `Quality check` with blur, small-face or insufficient-eye-distance reasons.
+Itamar's legacy embedding references have no associated portrait, while a newer
+GUI-enrolled profile has one. This is the reported hardware evidence; no direct
+camera connection is available in the build environment.
+
+## Implemented change
+
+- Gate persistence on usable embeddings and all recognition/capture quality
+  checks. Select the best of consecutive qualifying observations and use a
+  bounded cross-track duplicate cache. Existing history is not purged by upgrade.
+- Add landmark consistency/severe-pose checks and skip encoding rejected crops.
+- Add authenticated profile-photo upload, bounded JPEG header validation before
+  decoding, exact-one-face enrollment and shared inference scheduling. Add primary
+  portrait/reference controls and user-defined multi-membership groups.
+- Migrate legacy embedding-only galleries without losing templates. Backups carry
+  groups, memberships, aligned reference metadata and primary portraits. Failed
+  uploads/validation do not mutate the active gallery.
+- Preserve the 0.2.3 write-session transport and the independent native preview.
+
+## Validation boundaries
+
+Portable suites cover quality gating, best-frame selection, duplicate suppression,
+state persistence, gallery migration/backup, upload transaction failure paths,
+groups, browser interactions and authenticated HTTP body limits. Native OpenCV
+host tests exercise quality measurement, JPEG encoding/decoding and predecode
+rejection; the target build compiles the actual SFace/YuNet photo path into the
+AArch64 package. Refer to the delivered CI and package verification reports for
+actual results and the exact source commit.
+
+The synthetic geometry/quality fixtures are not a recognition-accuracy benchmark.
+No percentage reduction in capture count, on-device upload latency or new-version
+camera acceptance is claimed from these tests. The installed models still run
+on the CPU; this change does not activate the DLPU.
+
+## Device acceptance for this update
+
+1. Export the existing gallery, install as an upgrade, refresh with Ctrl+F5 and
+   verify 0.2.4 plus the previous names/template counts.
+2. Keep one person in view: qualified captures should be spaced by the duplicate
+   interval. Turn away/move out of focus: rejected observations should not add
+   new capture JPEGs. Test two different people in the same scene.
+3. Upload one clear photo into an existing photo-less profile; verify the new
+   reference count and portrait, switch the primary photo and reload the page.
+   Upload a blurred or multi-person photo and check that the profile is unchanged.
+4. Create two groups, assign a person to both, filter the gallery and rename a
+   group. Restart the app and verify names, memberships and primary portraits.
+5. Export a new backup and restore it on a test/spare camera, then verify all
+   references and group memberships. Keep the original backup until validated.
+6. Confirm native video and settings/enrollment writes continue to work. Observe
+   the app's CPU/load and actual detection quality in the intended scene.
+
+---
+
+# Historical version 0.2.3 — write-session compatibility — 2026-12-10
+
+## Hardware report and reproduced failure modes
+
+The user confirmed 0.2.2 is installed and supplied a new enrollment screenshot
+showing `Cross-origin requests are not allowed`. Thus the 0.2.2 on-camera save
+acceptance test failed. No raw FastCGI environment or rejection reason was
+provided; the screenshot does not establish which header was missing/rewritten.
+
+The 0.2.2 policy still rejects writes when Fetch Metadata is missing and the
+FastCGI scheme is internal HTTP/unknown, or when Host/SERVER_NAME describes an
+internal endpoint. Both cases are now reproducible regression inputs. A browser
+certificate warning alone does not prove Fetch Metadata is absent.
+
+## Change and security boundary
+
+Before each mutation the GUI reads authenticated `GET api.cgi?op=session` and
+submits its 256-bit OS-random runtime token in `X-FaceLab-CSRF`. The API requires
+this token for every POST before reading its body or calling the handler. The
+token rotates on API restart; session reads do not rotate it or disrupt other
+tabs. It is never persisted, logged, placed in URLs or exported.
+
+Apache's existing administrator access rule still authenticates the route. Its
+JSON response is non-cacheable and non-executable, uses same-origin resource
+policy, and grants no CORS access. Browser SOP prevents a different origin from
+reading the capability. Explicit cross-site/same-site Fetch Metadata, null or
+malformed Origin, non-JSON bodies, missing custom markers and missing/wrong
+tokens remain rejected. No Forwarded/X-Forwarded metadata is trusted. A valid
+token provides the independent proof needed to tolerate backend Host/scheme
+ambiguity. Other read-only operations retain their existing origin checks.
+
+The frontend fetches a fresh token for each mutation and applies one bounded
+deadline to bootstrap and POST. It does not automatically repeat a failed write,
+because a lost response may follow an already committed mutation.
+
+Reference: [OWASP CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+describes tokens returned in JSON and sent through custom request headers, and
+the compatibility limits of relying on intermediary-forwarded request metadata.
+
+## Validation and device acceptance
+
+- Local policy suite: 280 checks passed.
+- Frontend: 10 write-session and 10 existing preview tests passed.
+- Native fixture compiles with warnings treated as errors. Local Unix-socket
+  listeners are unavailable, so the full transport suite runs in GitHub CI.
+- Transport cases include settings/enroll through missing/rewritten metadata,
+  unchanged mutation counts after rejection, tokens from other runtimes,
+  rotation on the same API object's restart, and existing socket lifecycle cases.
+- See the final Actions run and package verification report for actual SDK and
+  transport results. No camera-side save success is claimed from host tests.
+
+Upgrade over 0.2.2, refresh with Ctrl+F5, register an eligible capture, save a
+changed setting, reload and confirm both persist. If a request is still rejected,
+capture the new fixed `API request rejected` reason without credentials or tokens.
+Video, inference, gallery format and retention policy remain as in 0.2.2.
+
+---
+
+# Historical version 0.2.2 — writes, video and performance — 2026-12-09
+
+## Observed problem and scope
+
+The user reported that 0.2.1 now starts. Camera screenshots show a connected
+API, capture history and a loaded identity, but both enrollment and settings
+return `Cross-origin requests are not allowed`. The screen also reports CPU
+analysis at about 3 FPS and a 321 ms latest analysis in an empty scene.
+These are user-provided observations, not a controlled throughput benchmark.
+
+The 0.2.1 request adapter derived the external scheme from FastCGI environment
+variables. It could classify an HTTPS browser request as HTTP if the camera's
+internal handoff omitted or changed those values. The exact CGI environment on
+this camera has not been captured. The new regression reproduces that mismatch
+and the patch accepts a browser-controlled `Sec-Fetch-Site: same-origin` signal
+while still validating Origin syntax and normalized host/port. Foreign origins,
+cross-site metadata, malformed origins and invalid mutation headers remain
+rejected. The app does not trust arbitrary forwarded headers.
+
+Native H.264 video now uses the documented camera endpoint independently of
+inference. Exact analyzed-frame mode remains available. CPU settings, latest-frame
+handoff and timing are implemented as described in [GUI_GUIDE.md](GUI_GUIDE.md).
+The changes do not establish a 25 FPS camera result or a 15 FPS inference result.
+
+## Release checks and remaining hardware checks
+
+The local runtime suite passes 175 integration checks and the new frame-handoff
+suite passes 18 checks. Python enrollment/build/event checks pass 23 tests.
+Request-policy cases and the real transport suite cover the HTTPS handoff
+regression. The preview transport suite exercises fallback, framing bounds,
+observable playback state and cancellation with substituted browser/camera
+boundaries. See Actions for the exact final-commit SDK and transport results.
+
+The EAP must still be installed and checked on the Q1728: save a setting, register
+an eligible capture, verify native playback, compare one-face inference metrics,
+and restart to check persistence. No physical-camera latency, CPU utilization,
+biometric error rate, native-video throughput or DLPU acceleration is certified
+by host tests. The optional model conversion and standalone Larod probe have
+separate limitations in [ARTPEC9_ACCELERATION.md](ARTPEC9_ACCELERATION.md).
+
+## Earlier version 0.2.1 startup fix — 2026-12-09
+
+User-provided Q1728 / AXIS OS 13.0.114 screenshots confirm that version 0.2.0
+installed and its static GUI opened, but the process repeatedly exited with
+`The FastCGI socket path is not an application-owned socket`. API requests
+returned HTTP 503. This is a failed hardware acceptance test, not a functioning
+on-camera GUI result.
+
+The error was emitted by our pre-bind `lstat`/UID guard. It establishes that a
+preexisting endpoint was rejected; it does not identify the entry's type or UID.
+The [official AXIS example](https://github.com/AxisCommunications/acap-native-sdk-examples/blob/main/web-server/http-requests-using-fastcgi/app/fastcgi_example.c)
+opens the platform-supplied `FCGI_SOCKET_NAME` directly. Upstream libfcgi replaces
+that pathname before binding a new Unix socket.
+
+Version 0.2.1 permits a stale socket regardless of its old UID, a zero-length
+placeholder and a symlink without following its target. It verifies the newly
+created socket, keeps camera-admin authentication and request-origin checks,
+and only unlinks its own recorded device/inode during cleanup. Nonempty data
+files, directories and special files are still protected.
+
+New transport cases cover these startup forms, forced termination/restart,
+another UID's stale socket, preservation of symlink targets and replacement
+inodes, plus the existing partial-request/shutdown cases. The foreign-UID test
+reports a skip explicitly if passwordless sudo is unavailable on a host.
+
+Build/CI results and the exact package checksum are recorded after verification.
+Installation and API startup of 0.2.1 on the actual Q1728 remain pending.
+
+Upgrade over 0.2.0 rather than uninstalling. Look for `FastCGI API ready` and
+`Face Recognition Lab 0.2.1` in fresh App log entries, then verify live frames and
+the existing gallery. Restarting the camera or changing recognition thresholds
+does not fix the 0.2.0 startup guard.
+
+---
+
+# Historical version 0.2.0 validation — 2026-12-09
 
 Implemented source: camera GUI, full-source alignment, quality gates, on-camera enrollment, private reference photos, FIFO, backups, AXIS events, webhooks and camera-managed MQTT.
 
@@ -7,7 +200,7 @@ Implemented source: camera GUI, full-source alignment, quality gates, on-camera 
 - FastCGI request policy: 134 checks passed. All 53 real FastCGI Unix-socket transport checks passed in CI, including stalled body, pre-header, partial-parameter and persistent-connection shutdown.
 - Browser tests with synthetic API fixtures passed live frame sequencing, enrollment, settings, backup import/export, responsive layout, errors, safe name rendering and keyboard interaction.
 - Native SDK package build: passed in both the PR compilation check and the vendor-specific manual package build. The actual SDK 13 headers and aarch64 libraries compiled and linked the full app, including AXIS Event, curl and FastCGI.
-- Q1728 version 0.2 installation, on-camera GUI, native events, MQTT receiver and sustained performance: **not yet tested**.
+- Q1728 version 0.2.0 installation and static GUI: observed; **API startup failed on the camera**, as documented above. Native events, MQTT receiver and sustained performance remain unverified.
 - Biometric error rates, liveness and DLPU acceleration: **not validated / not implemented**.
 
 The device acceptance steps are in [GUI_GUIDE.md](GUI_GUIDE.md). Do not reuse the older 0.1 detection benchmark as a 0.2 performance claim.

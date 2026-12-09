@@ -1,4 +1,4 @@
-# Camera GUI guide — version 0.2
+# Camera GUI guide — version 0.2.4
 
 ## Open the application
 
@@ -16,12 +16,45 @@ After the update, open **People** and verify the migrated names and reference
 template counts before registering anyone again. Legacy galleries contain
 templates without portrait images, so initials instead of a portrait are
 expected until you add a GUI reference. An absent portrait alone does not mean
-the original templates were lost. Add new captures to the existing person as
-described below; creating the same name again is rejected.
+the original templates were lost. Open **Manage** on that person and upload a
+clear portrait, or add a new capture to the existing person. Creating the same
+name again is rejected.
 
 The UI and inference run on the camera. No internet connection or external web
 assets are needed for the interface. An external endpoint is contacted only if
 you explicitly configure and enable an integration.
+
+### Saving after an upgrade to 0.2.3
+
+Refresh the application with **Ctrl+F5** after upgrading. Each save now obtains a
+short in-memory write session from the same authenticated camera API before
+submitting the change. This supports cameras that omit or rewrite the external
+origin metadata in their FastCGI handoff. No separate setting or credentials are
+needed. Check both enrollment and settings persistence on the actual device.
+
+If a save times out, check whether it took effect before submitting it again;
+the interface deliberately does not repeat uncertain writes. If the page asks
+to refresh its write session, reload it and try once more. A repeated failure
+should be accompanied by the fresh `API request rejected` App log entry.
+
+## Smooth video and analyzed frames
+
+Version 0.2.2 opens a native H.264 stream from the camera's authenticated
+`/axis-cgi/media.cgi` endpoint. The initial request is 1280 × 720 at 25 FPS;
+1080p is selectable. This stream is independent of the face analyzer. The
+requested video rate is not a measured rate or a guarantee: the capture mode,
+other streams, network and browser determine the result. The player reports
+actual presented-frame FPS when the browser exposes that measurement.
+
+If H.264 cannot start or stalls, the interface tries a bounded native MJPEG
+fallback. It stops media connections when paused, hidden or on another page,
+and offers reconnect rather than creating an unlimited number of streams.
+
+Choose **Analyzed frames** for exact image/box/name/score alignment. That mode
+shows frames actually processed by the analyzer, so its update rate follows
+analysis throughput. Browser boxes are deliberately not drawn over unrelated
+native video frames. The camera's own native boxes, if present in the stream,
+still update at the analysis rate.
 
 ## First enrollment
 
@@ -42,7 +75,7 @@ you explicitly configure and enable an integration.
 6. Test a second person who is not enrolled, and test looking away or moving out
    of frame. Poor quality must remain distinguishable from an evaluated Unknown.
 
-Captures update at the configured interval, not for every video frame. Enrollment
+Captures pass the clear-face policy below before they are saved. Enrollment
 uses the embedding extracted from the source image when the capture was made;
 it does not re-extract an embedding from the compressed UI thumbnail.
 
@@ -53,13 +86,35 @@ identification; the application cannot know that a user-supplied label is correc
 ## People and backups
 
 **People** lists the name, number of reference templates and a reference portrait.
-You can add references, rename or delete a person. Deleting the person removes
+Open **Manage** to edit the name, group memberships and reference collection.
+Choose a JPEG, PNG or WebP photo in the upload area, review the preview and add it
+to that person. The browser normalizes the upload to a bounded JPEG; the camera
+must detect exactly one usable face and extract its SFace reference before the
+photo is saved. A failed upload leaves the existing profile unchanged. Uploading
+may briefly pause analysis while the camera shares its CPU budget; native live
+video remains independent.
+
+The uploaded reference becomes the profile photo. You can choose another saved
+reference as the primary photo, or remove an individual reference. Legacy
+embedding-only references are listed without invented portraits. At least one
+reference must remain; use **Delete person** to remove the entire identity.
+Each person can have up to 20 references, with a total of 500 across 100 people.
+
+Use **Manage groups** in Registered people to create, rename or delete named
+groups such as **Employees**, **Authorized** or **Suspects**. Membership is set
+by you in each person's profile; a person can belong to several groups. Use the
+group filter to browse a subset of people. Deleting a group removes its
+memberships and leaves the people and their reference images in place. Groups
+organize the gallery; they do not automatically judge or assign a person's role.
+
+Deleting a person removes
 its active templates and enrolled portraits. Historical capture/event records
 are separate observations and retain their original labels until their own
 expiry or explicit clearing.
 
-**Export gallery** creates a private JSON backup of names, templates and all GUI
-enrollment reference images. **Import gallery** validates the model and data,
+**Export gallery** creates a private JSON backup of names, groups, memberships,
+primary portraits, templates and all GUI enrollment reference images.
+**Import gallery** validates the model and data,
 then replaces the current gallery after confirmation. Legacy schema-1 galleries
 from the Python enrollment tool are supported without portraits.
 
@@ -85,6 +140,36 @@ uninstallation, a factory reset or storage failure.
 | Event cooldown | 10 seconds | Minimum interval per track between identity events |
 | Capture interval | 5 seconds | Minimum interval per track for saved face crops |
 
+## Clear face capture policy
+
+Version 0.2.4 checks quality before writing history. A low-quality or unevaluated
+face can still appear in live diagnostics, but no new history JPEG is saved for
+it. Five-landmark consistency, clipping and severe face-turn/tilt checks reject
+unsuitable crops before encoding them. These are quality heuristics, not a
+guarantee that every accepted crop is a useful portrait in every scene.
+
+| Capture setting | Default | Purpose |
+| --- | --- | --- |
+| Minimum capture detection score | 0.90 | Stronger face-candidate score for saved history |
+| Minimum capture face size | 100 px | Minimum source width and height |
+| Minimum capture eye distance | 32 px | Sufficient facial detail between the eyes |
+| Minimum capture sharpness | 60 | Reject soft crops using normalized Laplacian variance |
+| Qualifying observations | 3 | Select the best crop from consecutive qualified observations |
+| Duplicate suppression window | 30 seconds | Reduce repeated saves for a known person or a very similar unknown embedding, even if a short-lived track changes |
+
+Capture thresholds apply in addition to the recognition quality checks; the
+stricter value wins. The duplicate cache is bounded, and unknown-face suppression
+is deliberately conservative. It is not a persistent visitor identity system.
+Two different registered people are not merged just because they appear close
+together. The profile-upload path uses these same quality thresholds, without
+requiring a temporal sequence for a single uploaded photograph.
+
+New capture settings receive these defaults when upgrading an existing 0.2.3
+installation. Existing recognition thresholds, stored people, settings and
+history are preserved. Previously saved poor crops remain in the history until
+normal FIFO eviction or your explicit deletion. **Clear history** deletes
+capture history after confirmation; registered reference images are separate.
+
 The sharpness measure has no percentage interpretation. Pose, exposure, blur,
 landmark accuracy and distance all affect comparisons. Move closer or improve
 the camera view before lowering identity thresholds to compensate for poor
@@ -94,6 +179,36 @@ Changes are saved to camera-private storage and apply to subsequent frames.
 Changing settings or the gallery clears pending track confirmations. The app
 never treats an old positive match as a current positive result after current
 comparisons fail.
+
+## Performance settings
+
+| Setting | Initial value | Effect |
+| --- | --- | --- |
+| Requested analysis FPS | 15 | Source/analysis target, adjustable 1–15; not guaranteed achieved FPS |
+| OpenCV CPU threads | 4 | Parallel inference budget, adjustable 1–4 and bounded by available cores |
+| Detector longest edge | 640 | 320/480/640; smaller inputs reduce detector work but can miss smaller faces |
+| Identity faces per frame | 5 | Maximum SFace extractions per analyzed frame, adjustable 1–20 |
+
+Analysis always uses the full-source face and mapped landmarks for alignment,
+even when the detector operates on a smaller image. The source is a separate
+1280 × 720 RGB stream. A bounded latest-frame handoff drops superseded frames
+when inference is slower than capture; it does not queue seconds of stale work.
+
+The interface reports detector, recognition, preview and total timings, actual
+OpenCV threads, requested analysis rate and skipped capture frames. More threads
+or a higher request rate do not establish a faster result. Compare the measured
+FPS and timing with a face present, because SFace work is not incurred for an
+empty scene. Also check the camera's other analytics and recording workload.
+
+Start with 640 and four threads for the Q1728, then compare 480 if greater
+throughput is more important than detection of smaller faces. Keep recognition
+quality thresholds unchanged while comparing speed. Lowering quality thresholds
+or admitting blurred references is not a performance optimization.
+
+This EAP still uses the CPU models. The DLPU is not selected by increasing CPU
+threads or requested FPS. See the separate
+[ARTPEC-9 conversion and diagnostic work](ARTPEC9_ACCELERATION.md) for the
+remaining conversion, on-device compilation and recognition validation steps.
 
 ## History and capacity
 
@@ -133,8 +248,9 @@ After upgrading from 0.1, verify the new version independently:
 
 1. **Open and authentication:** administrator succeeds; a viewer cannot access
    app data or mutation endpoints.
-2. **Live alignment:** face boxes align after movement and reconnect; stale data
-   is labeled instead of appearing live.
+2. **Video:** check native playback and pause/reconnect; distinguish requested
+   video FPS from actual analysis FPS. In analyzed-frame mode, boxes align with
+   their image after movement/reconnect and stale data is labeled.
 3. **First enrollment:** select 2–3 usable captures, register one person and see
    the name on later current frames.
 4. **Unknown and quality:** test an unregistered person and poor/turned-away
@@ -147,8 +263,10 @@ After upgrading from 0.1, verify the new version independently:
    receiver gets a real face event with the expected event ID and score fields.
 8. **MQTT:** verify camera-reported status and an actual received message; API
    acceptance alone is insufficient.
-9. **Load:** check FPS, frame age, app log and storage over a representative
-   extended run with other installed analytics enabled.
+9. **Load:** compare the stage timings and actual FPS with zero, one and several
+   faces; check frame age, app log and storage over an extended run with other
+   installed analytics enabled. Changes to CPU/FPS settings must persist after
+   restart, and source frames must not accumulate in a delayed queue.
 
 A second ARTPEC-9 model needs the same acceptance steps. The app currently uses
 CPU models and has no liveness feature or established biometric error rates.

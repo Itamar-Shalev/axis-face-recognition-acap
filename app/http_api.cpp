@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -30,20 +31,22 @@ namespace face_lab {
 namespace {
 
 constexpr std::size_t kBodyLimit = 64 * 1024;
+constexpr std::size_t kPhotoUploadLimit = 3 * 1024 * 1024;
 constexpr std::size_t kGalleryImportLimit = 64 * 1024 * 1024;
 constexpr std::size_t kResponseLimit = 80 * 1024 * 1024;
 constexpr std::size_t kQueryLimit = 4096;
-constexpr std::array<std::string_view, 5> kGetOperations = {
-    "state", "frame", "capture", "portrait", "gallery_export"};
-constexpr std::array<std::string_view, 9> kPostOperations = {
+constexpr std::array<std::string_view, 7> kGetOperations = {
+    "state", "frame", "capture", "portrait", "reference", "gallery_export", "session"};
+constexpr std::array<std::string_view, 14> kPostOperations = {
     "enroll", "person_update", "person_delete", "capture_delete", "captures_clear",
-    "settings", "events_clear", "integration_test", "gallery_import"};
+    "settings", "events_clear", "integration_test", "gallery_import", "person_upload",
+    "person_reference_primary", "person_reference_delete", "group_save", "group_delete"};
 
-HttpResponse failure(int status, const char* message) {
+HttpResponse failure(int status, const char* message, const char* code = "http_request_failed") {
     HttpResponse response;
     response.status = status;
-    // All messages passed here are fixed strings, never request-derived values.
-    response.body = std::string("{\"ok\":false,\"error\":\"http_request_failed\",\"message\":\"") +
+    // All messages and codes passed here are fixed strings, never request data.
+    response.body = std::string("{\"ok\":false,\"error\":\"") + code + "\",\"message\":\"" +
                     message + "\"}";
     if (status == 405) response.headers.emplace("Allow", "GET, POST");
     return response;
@@ -77,6 +80,40 @@ bool bounded_param(FCGX_Request& request, const char* name, std::size_t limit,
     if (length > limit) return false;
     result.assign(raw, length);
     return true;
+}
+
+// Apache supplies administrator authentication for this endpoint. A fresh,
+// process-local capability proves that a POST caller could read its protected
+// JSON session response. The browser's same-origin policy prevents another
+// origin from reading it; no CORS permission is emitted by this API.
+// Never persist, log, put in URLs, or reuse this value after API restart.
+bool create_write_token(std::string& result) {
+    std::array<unsigned char, 32> random{};
+    std::size_t offset = 0;
+    while (offset < random.size()) {
+        const auto received = ::getrandom(random.data() + offset, random.size() - offset, 0);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) return false;
+        offset += static_cast<std::size_t>(received);
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    result.clear();
+    result.reserve(random.size() * 2);
+    for (const auto byte : random) {
+        result.push_back(hex[byte >> 4]);
+        result.push_back(hex[byte & 15]);
+    }
+    return true;
+}
+
+bool write_token_matches(const std::string& expected, const std::string& supplied) {
+    if (expected.size() != 64 || supplied.size() != expected.size()) return false;
+    // Compare all bytes; token contents must not control an early return.
+    volatile unsigned int difference = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        difference |= static_cast<unsigned char>(expected[i]) ^
+                      static_cast<unsigned char>(supplied[i]);
+    return difference == 0;
 }
 
 int hex_digit(char value) {
@@ -198,32 +235,57 @@ bool parse_authority(const std::string& raw, unsigned int default_port,
     return true;
 }
 
-bool same_origin(FCGX_Request& request, const std::string& origin) {
+bool parse_origin(const std::string& origin, std::string& scheme, Authority& authority) {
     const auto separator = origin.find("://");
     if (separator == std::string::npos) return false;
-    const std::string origin_scheme = lower_ascii(origin.substr(0, separator));
-    if (origin_scheme != "http" && origin_scheme != "https") return false;
-    Authority origin_authority;
-    if (!parse_authority(origin.substr(separator + 3), origin_scheme == "https" ? 443 : 80,
-                         origin_authority)) return false;
+    scheme = lower_ascii(origin.substr(0, separator));
+    if (scheme != "http" && scheme != "https") return false;
+    return parse_authority(origin.substr(separator + 3), scheme == "https" ? 443 : 80,
+                           authority);
+}
 
-    std::string https, scheme, server_port, host;
+// Legacy read-only routes can use the metadata as defense in depth. Writes use
+// the session capability instead: FastCGI's Host/scheme can describe an internal
+// connection and Fetch Metadata is not guaranteed to reach the application.
+// Return only fixed diagnostic codes, never request-derived values.
+const char* origin_rejection_reason(FCGX_Request& request, const std::string& origin,
+                                    bool browser_same_origin) {
+    std::string origin_scheme;
+    Authority origin_authority;
+    if (!parse_origin(origin, origin_scheme, origin_authority)) return "invalid_origin";
+
+    std::string host;
+    if (!bounded_param(request, "HTTP_HOST", 512, host) ||
+        (host.empty() && !bounded_param(request, "SERVER_NAME", 512, host)))
+        return "invalid_request_host";
+    if (host.empty()) return "missing_request_host";
+    Authority request_authority;
+    if (!parse_authority(host, origin_scheme == "https" ? 443 : 80, request_authority))
+        return "invalid_request_host";
+    if (origin_authority.host != request_authority.host ||
+        origin_authority.port != request_authority.port) return "authority_mismatch";
+
+    // A same-origin browser signal includes scheme, host and port. Continue to
+    // check the Origin syntax and Host authority above, but do not contradict
+    // that signal using the scheme of an internal FastCGI connection. Without
+    // Fetch Metadata (older browsers/API clients), require the strict scheme
+    // comparison below. Forwarded/X-Forwarded-* headers are never trusted.
+    if (browser_same_origin) return nullptr;
+
+    std::string https, scheme, server_port;
     if (!bounded_param(request, "HTTPS", 16, https) ||
         !bounded_param(request, "REQUEST_SCHEME", 16, scheme) ||
-        !bounded_param(request, "SERVER_PORT", 6, server_port) ||
-        !bounded_param(request, "HTTP_HOST", 512, host)) return false;
-    if (host.empty() && !bounded_param(request, "SERVER_NAME", 512, host)) return false;
+        !bounded_param(request, "SERVER_PORT", 6, server_port))
+        return "invalid_request_scheme";
     https = lower_ascii(https);
     scheme = lower_ascii(scheme);
     if (https == "on" || https == "1") scheme = "https";
-    else if (scheme != "http" && scheme != "https")
-        scheme = server_port == "443" ? "https" : "http";
-    if (scheme != origin_scheme) return false;
-
-    Authority request_authority;
-    return parse_authority(host, scheme == "https" ? 443 : 80, request_authority) &&
-           origin_authority.host == request_authority.host &&
-           origin_authority.port == request_authority.port;
+    else if (scheme != "http" && scheme != "https") {
+        if (https == "off" || https == "0" || server_port == "80") scheme = "http";
+        else if (server_port == "443") scheme = "https";
+        else return "missing_request_scheme";
+    }
+    return scheme == origin_scheme ? nullptr : "scheme_mismatch";
 }
 
 bool json_content_type(const std::string& value) {
@@ -232,7 +294,7 @@ bool json_content_type(const std::string& value) {
 }
 
 std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& input,
-                                           std::size_t& length) {
+                                           std::size_t& length, const std::string& write_token) {
     length = 0;
     std::string query;
     if (!bounded_param(request, "REQUEST_METHOD", 16, input.method) ||
@@ -253,10 +315,32 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
     if (!bounded_param(request, "HTTP_ORIGIN", 1024, origin) ||
         !bounded_param(request, "HTTP_SEC_FETCH_SITE", 32, fetch_site))
         return failure(403, "Invalid request origin");
-    if (!origin.empty() && !same_origin(request, origin))
+    if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none") {
+        syslog(LOG_WARNING, "API request rejected: origin_policy=fetch_site method=%s op=%s",
+               input.method.c_str(), input.op.c_str());
         return failure(403, "Cross-origin requests are not allowed");
-    if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none")
-        return failure(403, "Cross-origin requests are not allowed");
+    }
+    if (!origin.empty()) {
+        const char* reason = nullptr;
+        if (post_operation || input.op == "session") {
+            // The session route has no side effect and returns non-cacheable,
+            // non-executable JSON. SOP, authentication and the denied preflight
+            // protect its token, independently of forwarded target metadata.
+            // Explicit cross-site Fetch Metadata was already rejected above.
+            std::string scheme;
+            Authority authority;
+            if (!parse_origin(origin, scheme, authority)) reason = "invalid_origin";
+        } else {
+            reason = origin_rejection_reason(request, origin, fetch_site == "same-origin");
+        }
+        if (reason) {
+            syslog(LOG_WARNING,
+                   "API request rejected: origin_policy=%s fetch_metadata=%s method=%s op=%s",
+                   reason, fetch_site.empty() ? "missing" : fetch_site.c_str(),
+                   input.method.c_str(), input.op.c_str());
+            return failure(403, "Cross-origin requests are not allowed");
+        }
+    }
 
     std::string content_length;
     if (!bounded_param(request, "CONTENT_LENGTH", 24, content_length))
@@ -268,9 +352,19 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
             return failure(415, "Content-Type must be application/json");
         if (!bounded_param(request, "HTTP_X_FACELAB_REQUEST", 8, marker) || marker != "1")
             return failure(403, "X-FaceLab-Request header is required");
+        std::string supplied_token;
+        if (!bounded_param(request, "HTTP_X_FACELAB_CSRF", 64, supplied_token) ||
+            !write_token_matches(write_token, supplied_token)) {
+            syslog(LOG_WARNING, "API request rejected: write_session=invalid method=POST op=%s",
+                   input.op.c_str());
+            return failure(403,
+                "The write session is missing or expired. Refresh the application and try again.",
+                "write_session_required");
+        }
         if (content_length.empty()) return failure(411, "Content-Length is required");
 
-        const auto limit = input.op == "gallery_import" ? kGalleryImportLimit : kBodyLimit;
+        const auto limit = input.op == "gallery_import" ? kGalleryImportLimit :
+            input.op == "person_upload" ? kPhotoUploadLimit : kBodyLimit;
         if (!parse_size(content_length, limit, length))
             return failure(413, "Request body exceeds the permitted size or has invalid length");
         if (length == 0) return failure(400, "A JSON request body is required");
@@ -281,10 +375,16 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
     return std::nullopt;
 }
 
-HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler) {
+HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler,
+                     const std::string& write_token) {
     HttpRequest input;
     std::size_t length = 0;
-    if (auto error = prepare_request(request, input, length)) return std::move(*error);
+    if (auto error = prepare_request(request, input, length, write_token)) return std::move(*error);
+    if (input.op == "session") {
+        HttpResponse response;
+        response.body = "{\"ok\":true,\"csrf_token\":\"" + write_token + "\"}";
+        return response;
+    }
     if (length > 0) {
         input.body.resize(length);
         const int received = FCGX_GetStr(input.body.data(), static_cast<int>(length), request.in);
@@ -395,6 +495,7 @@ struct HttpApi::Impl {
     explicit Impl(Handler function) : handler(std::move(function)) {}
 
     Handler handler;
+    std::string write_token;
     std::atomic<bool> active{false};
     std::atomic<bool> stopping{false};
     int listener = -1;
@@ -403,6 +504,12 @@ struct HttpApi::Impl {
     std::mutex connection_mutex;
     int cancellation_fd = -1;
     std::string socket_path;
+    // Record the filesystem entry after bind. A socket descriptor's inode is
+    // different from its pathname inode on Linux, so fstat(listener) is not a
+    // substitute for this identity when deciding what shutdown may unlink.
+    dev_t socket_device = 0;
+    ino_t socket_inode = 0;
+    bool owns_socket_entry = false;
     std::thread worker;
 
     bool guard_connection(int connection) noexcept {
@@ -458,7 +565,7 @@ struct HttpApi::Impl {
             if (result != 0) break;
             if (!stopping.load()) {
                 try {
-                    respond(request, process(request, handler));
+                    respond(request, process(request, handler, write_token));
                 } catch (...) {
                     // Never expose request data or application secrets in logs.
                     syslog(LOG_ERR, "FastCGI request could not be processed");
@@ -492,8 +599,13 @@ struct HttpApi::Impl {
         if (listener >= 0) {
             ::close(listener);
             listener = -1;
-            if (!socket_path.empty()) ::unlink(socket_path.c_str());
         }
+        struct stat current{};
+        if (owns_socket_entry && !socket_path.empty() &&
+            ::lstat(socket_path.c_str(), &current) == 0 && S_ISSOCK(current.st_mode) &&
+            current.st_dev == socket_device && current.st_ino == socket_inode)
+            ::unlink(socket_path.c_str());
+        owns_socket_entry = false;
         socket_path.clear();
     }
 };
@@ -511,6 +623,11 @@ bool HttpApi::start(std::string& error) {
         error = "The HTTP API requires a request handler";
         return false;
     }
+    impl_->write_token.clear();
+    if (!create_write_token(impl_->write_token)) {
+        error = "Cannot initialize the API write session from operating-system randomness";
+        return false;
+    }
     const char* socket = std::getenv("FCGI_SOCKET_NAME");
     if (!socket || socket[0] != '/' || std::strchr(socket, ':') ||
         ::strnlen(socket, sizeof(sockaddr_un::sun_path)) >= sizeof(sockaddr_un::sun_path)) {
@@ -520,13 +637,26 @@ bool HttpApi::start(std::string& error) {
     impl_->socket_path = socket;
     struct stat prior{};
     const int inspected = ::lstat(socket, &prior);
-    if (inspected == 0 && (!S_ISSOCK(prior.st_mode) || prior.st_uid != ::geteuid())) {
-        error = "The FastCGI socket path is not an application-owned socket";
-        impl_->socket_path.clear();
-        return false;
+    if (inspected == 0) {
+        syslog(LOG_INFO, "FastCGI startup: existing endpoint mode=%#o uid=%lu euid=%lu path=%s",
+               static_cast<unsigned int>(prior.st_mode),
+               static_cast<unsigned long>(prior.st_uid),
+               static_cast<unsigned long>(::geteuid()), socket);
+        // AXIS supplies this runtime path in the process environment. Its
+        // initial entry need not already be a socket owned by this app. Match
+        // the official SDK example: FCGX_OpenSocket replaces the pathname
+        // before binding. A symlink is unlinked, never followed. Keep a guard
+        // against deleting a nonempty data file, directory or special device.
+        const bool replaceable = S_ISSOCK(prior.st_mode) || S_ISLNK(prior.st_mode) ||
+                                 (S_ISREG(prior.st_mode) && prior.st_size == 0);
+        if (!replaceable) {
+            error = "The FastCGI endpoint contains a nonempty file or unsupported file type; see startup metadata";
+            impl_->socket_path.clear();
+            return false;
+        }
     }
     if (inspected != 0 && errno != ENOENT) {
-        error = "Cannot inspect the FastCGI socket path";
+        error = std::string("Cannot inspect the FastCGI socket path: ") + std::strerror(errno);
         impl_->socket_path.clear();
         return false;
     }
@@ -537,15 +667,26 @@ bool HttpApi::start(std::string& error) {
     }
     impl_->listener = FCGX_OpenSocket(socket, 16);
     if (impl_->listener < 0) {
-        error = "Cannot create the FastCGI socket";
+        error = std::string("Cannot create the FastCGI socket: ") + std::strerror(errno);
         impl_->socket_path.clear();
         return false;
     }
+    struct stat created{};
+    if (::lstat(socket, &created) != 0 || !S_ISSOCK(created.st_mode) ||
+        created.st_uid != ::geteuid()) {
+        error = "Cannot verify the newly created FastCGI socket";
+        impl_->cleanup_socket();
+        return false;
+    }
+    impl_->socket_device = created.st_dev;
+    impl_->socket_inode = created.st_ino;
+    impl_->owns_socket_entry = true;
     // AXIS Apache connects as another account. The SDK example grants mode
     // 0777; a Unix socket only requires read/write permissions (0666). The
     // platform-supplied path and HTTP admin rule remain the access boundary.
     if (::chmod(socket, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) != 0) {
-        error = "Cannot grant the camera web server access to the FastCGI socket";
+        error = std::string("Cannot grant the camera web server access to the FastCGI socket: ") +
+                std::strerror(errno);
         impl_->cleanup_socket();
         return false;
     }
@@ -559,6 +700,8 @@ bool HttpApi::start(std::string& error) {
         impl_->cleanup_socket();
         return false;
     }
+    syslog(LOG_INFO, "FastCGI API ready: path=%s uid=%lu mode=0666", socket,
+           static_cast<unsigned long>(::geteuid()));
     return true;
 }
 
@@ -569,6 +712,7 @@ void HttpApi::stop() noexcept {
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_->active = false;
     impl_->cleanup_socket();
+    impl_->write_token.clear();
 }
 
 bool HttpApi::running() const noexcept { return impl_->active.load(); }

@@ -8,13 +8,19 @@
     snapshot: null, connected: false, failures: 0, pollTimer: null,
     polling: false, repoll: false, view: 'live', captureFilter: 'all',
     selected: new Set(), enrollIds: [], personId: null, settingsDirty: false,
+    profileWorking: false, profileDirty: false, photoGeneration: 0, photoUpload: null,
+    groupEditId: null, groupsWorking: false,
     savedSettings: {}, frameLoading: false, requestedFrame: null,
-    displayedSeq: null, frameUrl: null, frameGeneration: 0, lastFrameReceived: 0,
+    displayedSeq: null, frameUrl: null, frameGeneration: 0, frameController: null, lastFrameReceived: 0,
     lastReceived: 0, renderKeys: {}, confirmAction: null,
     mqtt: {working: false, connection: null, clientState: null, clientCheckedAt: null, config: null, configCheckedAt: null, clientVersion: null, eventVersion: null, error: ''},
   };
   const titles = {live: 'Live overview', captures: 'Face captures', people: 'Registered people', events: 'Recognition events', settings: 'Settings'};
   const fieldDefinitions = [
+    ['performance-fields', 'analysis_fps', 'Requested analysis FPS', 'number', 1, 15, 1, 'Maximum analysis frames per second. The Analysis speed tile reports measured throughput; smooth video has its own 25 FPS target.'],
+    ['performance-fields', 'cpu_threads', 'CPU threads', 'number', 1, 4, 1, 'Threads available to the face models. The camera limits this to its available CPUs. Other apps share these resources.'],
+    ['performance-fields', 'detector_width', 'Face detector input size', 'select', null, null, null, 'Longest side in pixels. A smaller input reduces detector work but can miss smaller or more distant faces.'],
+    ['performance-fields', 'max_identity_faces', 'Faces compared per analysis frame', 'number', 1, 20, 1, 'Maximum faces sent to identity comparison in one analyzed frame. More faces add processing time.'],
     ['recognition-fields', 'detection_threshold', 'Minimum detection score', 'number', 0.5, 0.99, 0.01, 'A detector score from 0 to 1. Only scores at or above this value are considered.'],
     ['recognition-fields', 'match_threshold', 'Minimum similarity', 'number', 0.1, 0.99, 0.01, 'Cosine similarity required for a known identity. For example, 0.50 is displayed as a 50% similarity score; it is not a probability.'],
     ['recognition-fields', 'match_margin', 'Separation from next person', 'number', 0, 0.5, 0.01, 'Minimum difference between the best and second-best identity scores.'],
@@ -22,6 +28,12 @@
     ['recognition-fields', 'min_face_pixels', 'Minimum face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels. Small faces lose useful detail.'],
     ['recognition-fields', 'min_eye_distance', 'Minimum eye spacing', 'number', 8, 160, 1, 'Minimum distance between detected eyes in analysis-image pixels.'],
     ['recognition-fields', 'min_blur', 'Minimum sharpness', 'number', 0, 1000, 1, 'Laplacian variance on a normalized 128 px grayscale face. Higher is sharper; this value is not a percentage.'],
+    ['capture-quality-fields', 'capture_min_detection_score', 'Capture detection score', 'number', 0.5, 0.99, 0.01, 'Minimum detector score for saved history. A higher value saves fewer uncertain detections. Recognition quality checks must also pass.'],
+    ['capture-quality-fields', 'capture_min_face_pixels', 'Capture face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels for a saved capture. Larger faces retain more detail.'],
+    ['capture-quality-fields', 'capture_min_eye_distance', 'Capture eye spacing', 'number', 8, 160, 1, 'Minimum distance between the eyes in analysis-image pixels. Helps exclude distant or heavily turned faces.'],
+    ['capture-quality-fields', 'capture_min_sharpness', 'Capture sharpness', 'number', 0, 1000, 1, 'Minimum sharpness for saved history. Higher values reject more blurred images; this is a sharpness measure, not a percentage.'],
+    ['capture-quality-fields', 'capture_confirm_frames', 'Clear observations before saving', 'number', 1, 10, 1, 'The best frame from this many consecutive qualifying observations is selected for the capture.'],
+    ['capture-quality-fields', 'capture_duplicate_seconds', 'Repeat capture cooldown', 'number', 0, 3600, 1, 'Minimum seconds between similar saved faces, including after brief tracking interruptions. Different people can still be saved. Set 0 to turn off this extra suppression.'],
     ['retention-fields', 'capture_interval_seconds', 'Capture interval per track', 'number', 2, 3600, 1, 'Minimum seconds between saved captures of the same tracked face.'],
     ['retention-fields', 'retention_days', 'Keep capture history for', 'number', 1, 90, 1, 'Maximum age in days. The oldest captures may be removed sooner when a capacity limit is reached.'],
     ['retention-fields', 'max_captures', 'Maximum saved captures', 'number', 50, 10000, 1, 'Oldest captures are removed first when the count limit is reached.'],
@@ -31,6 +43,268 @@
     ['integration-fields', 'webhook_enabled', 'Enable webhook delivery', 'checkbox', null, null, null, 'Send event JSON to your configured endpoint. HTTPS protects its contents in transit.'],
     ['integration-fields', 'webhook_url', 'Webhook URL', 'url', null, null, null, 'Use the endpoint of the application that should receive recognition events.'],
   ];
+
+  // BEGIN PREVIEW TRANSPORT
+  // VAPIX HTTP video uses camera authentication and never passes through the
+  // inference worker. MJPEG is a bounded fallback for devices/browsers without
+  // MP4-over-HTTP playback. Only the most recent decoded JPEG is displayed.
+  class MjpegParser {
+    constructor(contentType, onFrame) {
+      const match = /boundary=(?:"([^"\r\n]+)"|([^;\s]+))/i.exec(contentType || '');
+      const boundary = match && (match[1] || match[2]);
+      if (!/^multipart\/x-mixed-replace\b/i.test(contentType || '') || !boundary || boundary.length > 200) throw new Error('The camera did not return an MJPEG stream.');
+      this.boundary = new TextEncoder().encode('--' + boundary);
+      this.buffer = new Uint8Array(0); this.length = null; this.onFrame = onFrame; this.ended = false;
+    }
+    find(bytes) {
+      outer: for (let i = 0; i <= this.buffer.length - bytes.length; i += 1) {
+        for (let j = 0; j < bytes.length; j += 1) if (this.buffer[i + j] !== bytes[j]) continue outer;
+        return i;
+      }
+      return -1;
+    }
+    push(chunk) {
+      if (this.ended) return;
+      if (this.buffer.length + chunk.length > 4 * 1024 * 1024) throw new Error('The camera MJPEG frame exceeds the preview limit.');
+      const combined = new Uint8Array(this.buffer.length + chunk.length);
+      combined.set(this.buffer); combined.set(chunk, this.buffer.length); this.buffer = combined;
+      const separator = new Uint8Array([13, 10, 13, 10]);
+      while (this.buffer.length) {
+        if (this.length !== null) {
+          if (this.buffer.length < this.length) return;
+          const frame = this.buffer.slice(0, this.length);
+          this.buffer = this.buffer.slice(this.length); this.length = null;
+          if (frame[0] !== 0xff || frame[1] !== 0xd8 || frame[frame.length - 2] !== 0xff || frame[frame.length - 1] !== 0xd9) throw new Error('The camera returned an invalid preview image.');
+          this.onFrame(frame);
+          continue;
+        }
+        const boundaryAt = this.find(this.boundary);
+        if (boundaryAt < 0) {
+          if (this.buffer.length > 8192) throw new Error('The camera returned invalid MJPEG headers.');
+          return;
+        }
+        if (boundaryAt > 0) this.buffer = this.buffer.slice(boundaryAt);
+        if (this.buffer.length < this.boundary.length + 2) return;
+        if (this.buffer[this.boundary.length] === 45 && this.buffer[this.boundary.length + 1] === 45) { this.ended = true; return; }
+        const headerEnd = this.find(separator);
+        if (headerEnd < 0) {
+          if (this.buffer.length > 8192) throw new Error('The camera returned oversized MJPEG headers.');
+          return;
+        }
+        const headers = new TextDecoder().decode(this.buffer.slice(this.boundary.length, headerEnd));
+        const lengths = [...headers.matchAll(/^Content-Length:\s*(\d+)\s*$/gim)];
+        const length = lengths.length === 1 ? Number(lengths[0][1]) : 0;
+        if (!/^Content-Type:\s*image\/jpeg\s*$/im.test(headers) || !Number.isSafeInteger(length) || length < 4 || length > 2 * 1024 * 1024) throw new Error('The camera returned unsupported MJPEG frame headers.');
+        this.length = length; this.buffer = this.buffer.slice(headerEnd + 4);
+      }
+    }
+  }
+
+  class CameraPreview {
+    constructor(video, image, update) {
+      this.video = video; this.image = image; this.update = update;
+      this.active = false; this.key = ''; this.generation = 0; this.retryCount = 0;
+      this.frameUrl = null; this.controller = null; this.watch = null; this.retryTimer = null; this.frameCallback = null;
+    }
+    start(mode, resolution) {
+      const safeMode = mode === 'mjpeg' ? 'mjpeg' : 'auto';
+      const safeResolution = resolution === '1920x1080' ? resolution : '1280x720';
+      const key = safeMode + ':' + safeResolution;
+      if (this.active && this.key === key) return;
+      this.stop(); this.active = true; this.key = key; this.mode = safeMode; this.resolution = safeResolution; this.retryCount = 0;
+      this.attempt(safeMode === 'mjpeg' ? 'mjpeg' : 'h264');
+    }
+    stop() {
+      this.active = false; this.key = ''; clearTimeout(this.retryTimer); this.retryTimer = null;
+      this.release();
+    }
+    release() {
+      this.generation += 1; clearInterval(this.watch); this.watch = null;
+      if (this.controller) this.controller.abort(); this.controller = null;
+      if (this.frameCallback !== null && this.video.cancelVideoFrameCallback) this.video.cancelVideoFrameCallback(this.frameCallback);
+      this.frameCallback = null;
+      this.video.onloadeddata = null; this.video.onerror = null; this.video.onended = null;
+      this.video.pause(); this.video.removeAttribute('src'); this.video.load(); this.video.hidden = true;
+      this.image.hidden = true; this.image.removeAttribute('src');
+      if (this.frameUrl) URL.revokeObjectURL(this.frameUrl); this.frameUrl = null;
+    }
+    current(generation) { return this.active && this.generation === generation; }
+    detail(fps) {
+      const source = this.transport === 'h264' ? 'Camera H.264' : this.mode === 'auto' ? 'Camera MJPEG fallback' : 'Camera MJPEG';
+      const measured = fps !== null ? ' · ' + fps.toFixed(1) + (this.transport === 'mjpeg' ? ' FPS decoded' : ' FPS displayed') : this.transport === 'h264' && !this.video.requestVideoFrameCallback ? ' · displayed FPS unavailable in this browser' : '';
+      return source + ' · ' + this.resolution.replace('x', ' × ') + ' · up to 25 FPS requested' + measured + (this.transport === 'mjpeg' ? ' · higher network use' : '');
+    }
+    attempt(transport, reason = '') {
+      if (!this.active) return;
+      this.release(); this.transport = transport; this.startedAt = Date.now(); this.lastFrameAt = 0;
+      this.frames = 0; this.measuredFrames = 0; this.measuredAt = this.startedAt; this.lastVideoTime = -1;
+      const generation = this.generation;
+      this.update('connecting', this.detail(null), reason || 'Opening the camera’s video stream.');
+      this.watch = setInterval(() => {
+        if (!this.current(generation)) return;
+        const now = Date.now();
+        if (transport === 'h264' && !this.video.requestVideoFrameCallback && this.video.readyState >= 2 && this.video.videoWidth && this.video.currentTime !== this.lastVideoTime) {
+          this.lastVideoTime = this.video.currentTime; this.lastFrameAt = now;
+          this.show();
+        }
+        if (transport === 'h264' && this.video.readyState >= 2 && this.lastFrameAt) {
+          // Keep a delayed browser from accumulating an ever-growing live buffer.
+          try {
+            const buffered = this.video.buffered;
+            if (buffered.length) {
+              const range = buffered.length - 1, end = buffered.end(range);
+              if (Number.isFinite(end) && end - this.video.currentTime > 2) this.video.currentTime = Math.max(buffered.start(range), end - 0.3);
+            }
+          } catch (_) { /* the live range may no longer be seekable */ }
+        }
+        if ((!this.lastFrameAt && now - this.startedAt > 10000) || (this.lastFrameAt && now - this.lastFrameAt > 8000)) {
+          this.failed(generation, 'No recent video frames arrived.'); return;
+        }
+        if (this.lastFrameAt && now - this.measuredAt >= 1000) {
+          const canMeasure = transport === 'mjpeg' || !!this.video.requestVideoFrameCallback;
+          const fps = canMeasure ? Math.max(0, this.frames - this.measuredFrames) * 1000 / (now - this.measuredAt) : null;
+          this.measuredFrames = this.frames; this.measuredAt = now;
+          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), 'Waiting for the camera video to resume.');
+        }
+      }, 1000);
+      if (transport === 'h264') this.h264(generation); else this.mjpeg(generation);
+    }
+    show() {
+      this.video.hidden = this.transport !== 'h264'; this.image.hidden = this.transport !== 'mjpeg';
+    }
+    arrived(generation) {
+      if (!this.current(generation)) return;
+      const first = !this.lastFrameAt; this.lastFrameAt = Date.now(); this.frames += 1; this.retryCount = 0;
+      this.show(); if (first) this.update('live', this.detail(null), '');
+    }
+    h264(generation) {
+      const video = this.video;
+      const url = new URL('/axis-cgi/media.cgi', location.origin);
+      for (const [key, value] of Object.entries({container: 'mp4', videocodec: 'h264', audio: '0', resolution: this.resolution, fps: '25', videozfpsmode: 'fixed'})) url.searchParams.set(key, value);
+      video.muted = true;
+      video.onloadeddata = () => {
+        if (!this.current(generation) || video.readyState < 2 || !video.videoWidth) return;
+        // A display:none video may not submit frames to the compositor, so it
+        // cannot supply requestVideoFrameCallback. Reveal the decoded video
+        // under the connecting overlay; LIVE still waits for its first callback.
+        video.hidden = false;
+        if (!video.requestVideoFrameCallback) this.arrived(generation);
+      };
+      video.onerror = () => this.failed(generation, 'H.264 playback was not available from this camera or browser.');
+      video.onended = () => this.failed(generation, 'The camera video stream ended.');
+      if (video.requestVideoFrameCallback) {
+        const next = () => {
+          if (!this.current(generation)) return;
+          this.arrived(generation); this.frameCallback = video.requestVideoFrameCallback(next);
+        };
+        this.frameCallback = video.requestVideoFrameCallback(next);
+      }
+      video.src = url.href;
+      const playing = video.play();
+      if (playing?.catch) playing.catch(() => this.failed(generation, 'The browser could not start H.264 playback.'));
+    }
+    async mjpeg(generation) {
+      this.controller = new AbortController();
+      const controller = this.controller;
+      let reader;
+      let pending = null, decoding = false;
+      const decodeLatest = async () => {
+        if (decoding || !pending || !this.current(generation)) return;
+        decoding = true;
+        const frame = pending; pending = null;
+        const url = URL.createObjectURL(new Blob([frame], {type: 'image/jpeg'}));
+        let keep = false;
+        try {
+          const decoded = new Image(); decoded.src = url; await decoded.decode();
+          if (!this.current(generation)) return;
+          const previous = this.frameUrl; this.frameUrl = url; this.image.src = url; keep = true;
+          if (previous) URL.revokeObjectURL(previous);
+          this.arrived(generation);
+        } catch (_) { this.failed(generation, 'A camera video frame could not be decoded.'); }
+        finally { if (!keep) URL.revokeObjectURL(url); decoding = false; if (pending && this.current(generation)) decodeLatest(); }
+      };
+      try {
+        const url = new URL('/axis-cgi/mjpg/video.cgi', location.origin);
+        for (const [key, value] of Object.entries({resolution: this.resolution, fps: '25', compression: '35'})) url.searchParams.set(key, value);
+        const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
+        if (!this.current(generation)) return;
+        if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'Sign in to the camera, then reconnect video.' : 'Camera video returned HTTP ' + response.status + '.');
+        if (!response.body?.getReader) throw new Error('This browser cannot read the camera’s compatibility stream.');
+        const parser = new MjpegParser(response.headers.get('Content-Type'), (frame) => { pending = frame; decodeLatest(); });
+        reader = response.body.getReader();
+        while (this.current(generation)) {
+          const result = await reader.read();
+          if (result.done) throw new Error('The camera video stream ended.');
+          parser.push(result.value);
+          if (parser.ended) throw new Error('The camera video stream ended.');
+        }
+      } catch (error) { if (error.name !== 'AbortError') this.failed(generation, error.message || 'Camera video could not be opened.'); }
+      finally { if (reader) { try { await reader.cancel(); } catch (_) { /* connection already closed */ } } }
+    }
+    failed(generation, message) {
+      if (!this.current(generation)) return;
+      if (this.transport === 'h264' && this.mode === 'auto') {
+        this.attempt('mjpeg', message + ' Trying the camera’s MJPEG stream.'); return;
+      }
+      const transport = this.transport;
+      this.release(); this.retryCount += 1;
+      const delay = Math.min(15000, 2000 * 2 ** Math.min(this.retryCount - 1, 3));
+      this.update('offline', this.detail(null), message + ' Retrying in ' + Math.round(delay / 1000) + ' seconds.');
+      this.retryTimer = setTimeout(() => { this.retryTimer = null; if (this.active) this.attempt(transport); }, delay);
+    }
+  }
+  // END PREVIEW TRANSPORT
+
+  const cameraPreview = new CameraPreview($('native-video'), $('live-image'), (status, detail, message) => {
+    if (isAnalysisView()) return;
+    $('stream-status').textContent = {connecting: 'CONNECTING', live: 'LIVE VIDEO', buffering: 'BUFFERING', offline: 'RETRYING'}[status];
+    $('stream-status').className = 'tiny-badge ' + (status === 'live' ? 'live' : 'offline');
+    $('preview-detail').textContent = detail;
+    $('video-empty').hidden = status === 'live' || status === 'buffering';
+    $('video-empty-title').textContent = status === 'offline' ? 'Camera video unavailable' : 'Connecting to camera video';
+    $('video-empty-description').textContent = message;
+  });
+
+  function isAnalysisView() { return $('preview-mode').value === 'analysis'; }
+
+  function cancelAnalysisFrame() {
+    state.frameGeneration += 1; state.requestedFrame = null; state.displayedSeq = null;
+    if (state.frameController) state.frameController.abort();
+    state.frameController = null;
+    if (state.frameUrl) URL.revokeObjectURL(state.frameUrl); state.frameUrl = null;
+    $('face-overlays').replaceChildren();
+  }
+
+  function syncPreview(restart = false) {
+    const analysis = isAnalysisView();
+    $('preview-resolution').disabled = analysis;
+    const enabled = state.view === 'live' && !document.hidden && !$('pause-preview').checked;
+    if (restart || !enabled || !analysis) cancelAnalysisFrame();
+    if (restart || !enabled || (analysis && cameraPreview.active)) cameraPreview.stop();
+    if (!enabled) {
+      $('live-image').hidden = true; $('video-empty').hidden = false;
+      $('stream-status').textContent = $('pause-preview').checked ? 'PREVIEW PAUSED' : 'PREVIEW STOPPED';
+      $('stream-status').className = 'tiny-badge';
+      $('video-empty-title').textContent = 'Preview paused';
+      $('video-empty-description').textContent = 'Resume the preview to open the camera video stream.';
+      $('preview-detail').textContent = 'The preview connection is closed. Analysis on the camera continues.';
+      return;
+    }
+    $('video-stage').style.aspectRatio = '16 / 9';
+    if (analysis) {
+      $('preview-help').textContent = 'This view pairs each analysis image with its own boxes. Its update rate is limited by inference and the application’s status polling.';
+      $('preview-detail').textContent = 'Analyzed images · exact frame and detection boxes · not the smooth camera stream';
+      $('stream-status').textContent = 'WAITING FOR ANALYSIS'; $('stream-status').className = 'tiny-badge';
+      $('video-empty').hidden = !!state.frameUrl;
+      $('video-empty-title').textContent = 'Waiting for an analyzed frame';
+      $('video-empty-description').textContent = 'The preview will update when the analysis engine produces a frame.';
+      if (state.snapshot) requestFrame(state.snapshot);
+    } else {
+      $('preview-help').textContent = 'Video runs independently of recognition. Any boxes drawn by the camera update at analysis speed. Select Analyzed frames + boxes to inspect the exact frame behind a result.';
+      cameraPreview.start($('preview-mode').value, $('preview-resolution').value);
+      if (state.snapshot && state.connected) renderOverlays(state.snapshot.faces, false);
+    }
+  }
 
   function node(tag, className, text) {
     const result = document.createElement(tag);
@@ -48,6 +322,7 @@
     return svg;
   }
 
+  // BEGIN API TRANSPORT
   function apiUrl(operation, params = {}) {
     const url = new URL('api.cgi', location.href);
     url.searchParams.set('op', operation);
@@ -56,30 +331,70 @@
   }
 
   async function api(operation, payload) {
+    const mutation = payload !== undefined;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), payload === undefined ? 10000 : 30000);
+    // One deadline covers the handshake and the write. A failed or interrupted
+    // mutation is never replayed automatically: it may already have committed.
+    const timeout = setTimeout(() => controller.abort(), mutation ? 30000 : 10000);
     try {
+      const headers = {'Accept': 'application/json'};
+      if (mutation) {
+        // Obtain a fresh capability from this authenticated API for each write.
+        // It stays in this call only, never in a URL, persistent storage or log.
+        // Do not infer the public HTTPS origin from FastCGI's internal metadata.
+        const sessionResponse = await fetch(apiUrl('session'), {
+          method: 'GET', credentials: 'same-origin', mode: 'same-origin',
+          redirect: 'error', cache: 'no-store', signal: controller.signal,
+          headers: {'Accept': 'application/json'},
+        });
+        if (sessionResponse.status === 401 || sessionResponse.status === 403) {
+          throw new Error('Camera administrator access is required to save changes. Sign in to the camera and reopen this application.');
+        }
+        if (sessionResponse.status === 404) {
+          throw new Error('The running application does not provide a write session. Confirm the latest version is running, then refresh this page with Ctrl+F5.');
+        }
+        if (!sessionResponse.ok) {
+          throw new Error('Could not start a write session (HTTP ' + sessionResponse.status + '). Check that the application is running, then try again.');
+        }
+        let session;
+        try { session = await sessionResponse.json(); } catch (error) {
+          if (error.name === 'AbortError') throw error;
+          throw new Error('Could not establish a write session. Refresh this page with Ctrl+F5 and try again.');
+        }
+        if (!session || typeof session !== 'object' || Array.isArray(session) || session.ok !== true || typeof session.csrf_token !== 'string' || !/^[0-9a-f]{64}$/.test(session.csrf_token)) {
+          throw new Error('Could not establish a write session. Refresh this page with Ctrl+F5 and try again.');
+        }
+        // A timeout may occur just as a completed JSON response is delivered.
+        if (controller.signal.aborted) throw Object.assign(new Error('Request aborted'), {name: 'AbortError'});
+        headers['Content-Type'] = 'application/json';
+        headers['X-FaceLab-Request'] = '1';
+        headers['X-FaceLab-CSRF'] = session.csrf_token;
+      }
       const response = await fetch(apiUrl(operation), {
-        method: payload === undefined ? 'GET' : 'POST',
-        credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-        headers: payload === undefined ? {'Accept': 'application/json'} : {
-          'Accept': 'application/json', 'Content-Type': 'application/json', 'X-FaceLab-Request': '1',
-        },
-        body: payload === undefined ? undefined : JSON.stringify(payload),
+        method: mutation ? 'POST' : 'GET',
+        credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
+        cache: 'no-store', signal: controller.signal, headers,
+        body: mutation ? JSON.stringify(payload) : undefined,
       });
       let data;
-      try { data = await response.json(); } catch (_) {
+      try { data = await response.json(); } catch (error) {
+        if (error.name === 'AbortError') throw error;
         if (response.status === 401 || response.status === 403) throw new Error('Camera authentication is required. Sign in to the camera and reopen this application.');
         throw new Error('The camera returned an unexpected response (HTTP ' + response.status + '). Check that the application is running.');
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('The camera returned an unexpected API response. Check that the application is running.');
+      if (mutation && response.status === 403 && data.error === 'write_session_required') {
+        throw new Error('The write session expired or was rejected. Refresh this page with Ctrl+F5 and try again.');
       }
       if (!response.ok || data.ok === false) throw new Error(data.message || 'The camera could not complete this request (HTTP ' + response.status + ').');
       return data;
     } catch (error) {
-      if (error.name === 'AbortError') throw new Error('The camera did not respond in time. Please try again.');
-      if (error instanceof TypeError) throw new Error('Could not reach the application. Check your connection and the camera’s Apps page.');
+      if (error.name === 'AbortError') throw new Error(mutation ? 'The camera did not respond in time. Check whether the change was saved before trying again.' : 'The camera did not respond in time. Please try again.');
+      if (error instanceof TypeError) throw new Error(mutation ? 'The connection was interrupted. Check whether the change was saved before trying again.' : 'Could not reach the application. Check your connection and the camera’s Apps page.');
       throw error;
     } finally { clearTimeout(timeout); }
   }
+  // END API TRANSPORT
 
   // VAPIX is a separate, administrator-authenticated API on this same camera.
   // Client configuration can contain credentials: only its status fields are read.
@@ -237,7 +552,26 @@
   }
 
   function eligible(capture) {
-    return capture.eligible !== false && capture.state !== 'low_quality' && qualityReasons(capture).length === 0;
+    return capture.eligible === true && capture.state !== 'low_quality' && qualityReasons(capture).length === 0;
+  }
+
+  function enrollmentReasons(capture) {
+    const descriptions = {
+      low_detection_score: 'The detector score is below the configured minimum.',
+      face_too_small: 'The face is too small. Move closer or zoom in.',
+      eyes_too_close: 'There are too few pixels between the eyes. Move closer or face the camera.',
+      image_blurred: 'The face is blurred. Check focus, lighting, and motion.',
+      face_clipped: 'The face extends outside the image. Keep the whole face in view.',
+      landmarks_clipped: 'Facial landmarks extend outside the image. Keep the whole face in view.',
+      invalid_landmarks: 'The detected facial landmarks are inconsistent. Choose a clear photo with the whole face visible.',
+      face_not_frontal: 'The face is too far turned. Look more directly toward the camera.',
+      processing_limit: 'This face exceeded the comparison limit for that frame. Choose another capture or increase Faces compared per analysis frame.',
+      alignment_failed: 'The face could not be aligned for comparison. Choose a clear, more frontal capture.',
+      recognition_disabled: 'Identity comparison was unavailable when this face was captured.',
+      not_evaluated: 'Identity features were not calculated for this capture. Choose a newer evaluated capture.',
+    };
+    const reasons = qualityReasons(capture).map((reason) => descriptions[reason] || reason.replaceAll('_', ' '));
+    return reasons.length ? reasons : eligible(capture) ? [] : ['This capture has no usable face reference. Choose a clearer, evaluated capture.'];
   }
 
   function setError(id, message) {
@@ -323,7 +657,7 @@
     });
     $('page-title').textContent = titles[state.view];
     document.title = titles[state.view] + ' · Face Recognition Lab';
-    if (state.view === 'live' && state.snapshot) requestFrame(state.snapshot);
+    syncPreview();
   }
 
   function connection(ok, message) {
@@ -338,11 +672,15 @@
       $('connection-error').textContent = message || 'Check your connection and make sure Face Recognition Lab is running.';
     }
     if (!ok) {
-      $('stream-status').textContent = 'OFFLINE';
-      $('stream-status').className = 'tiny-badge offline';
-      if (!state.frameUrl) {
-        $('video-empty-title').textContent = 'Camera unavailable';
-        $('video-empty-description').textContent = 'Live frames will resume when the connection returns.';
+      $('face-overlays').replaceChildren();
+      $('live-face-list').replaceChildren(node('span', 'muted small', 'Analysis is unavailable. Camera video has its own connection.'));
+      $('frame-timestamp').textContent = 'Analysis unavailable';
+      if (isAnalysisView()) {
+        cancelAnalysisFrame(); $('live-image').hidden = true; $('video-empty').hidden = false;
+        $('stream-status').textContent = 'ANALYSIS OFFLINE';
+        $('stream-status').className = 'tiny-badge offline';
+        $('video-empty-title').textContent = 'Analysis unavailable';
+        $('video-empty-description').textContent = 'Analyzed frames will resume when the application connection returns.';
       }
     }
     syncButtons();
@@ -404,30 +742,55 @@
     $('metric-frame-detail').textContent = camera.width && camera.height ? camera.width + ' × ' + camera.height + ' analysis' : 'Latest analyzed frame';
     $('metric-fps').textContent = number(status.fps) === null ? '—' : status.fps.toFixed(1);
     $('metric-inference').textContent = number(status.inference_ms) === null ? 'Measured on the device' : Math.round(status.inference_ms) + ' ms latest analysis';
+    const performance = number(status.performance?.total_ms) !== null && status.performance.total_ms > 0 ? status.performance : {};
+    const performanceDetails = [];
+    if (number(performance.requested_fps) !== null) performanceDetails.push('Target ' + performance.requested_fps + ' analysis FPS');
+    if (number(performance.total_ms) !== null && number(status.fps) !== null) performanceDetails.push(status.fps.toFixed(1) + ' FPS measured');
+    if (number(performance.cpu_threads) !== null) performanceDetails.push('CPU thread limit ' + performance.cpu_threads);
+    if (number(performance.detector_width) !== null) performanceDetails.push('detector ' + performance.detector_width + ' px');
+    for (const [key, label] of [['detector_ms', 'detection'], ['recognition_ms', 'quality + identity'], ['preview_ms', 'analysis preview'], ['total_ms', 'total']]) {
+      if (number(performance[key]) !== null) performanceDetails.push(Math.round(performance[key]) + ' ms ' + label);
+    }
+    if (number(performance.skipped_capture_frames) !== null) performanceDetails.push(integer(performance.skipped_capture_frames) + ' queued capture frames skipped');
+    $('performance-summary').textContent = performanceDetails.length ? performanceDetails.join(' · ') : 'Waiting for processing measurements.';
+    if (number(camera.cpu_threads_available) !== null) $('setting-cpu_threads').title = camera.cpu_threads_available + ' CPU threads available; the camera caps the active count automatically.';
     $('nav-capture-count').textContent = integer(status.captures_count ?? snapshot.captures.length);
     $('nav-people-count').textContent = integer(snapshot.people.length);
     const visibleIds = new Set(snapshot.captures.map((capture) => String(capture.id)));
     for (const selected of state.selected) if (!visibleIds.has(selected)) state.selected.delete(selected);
     if (changed('captures', snapshot.captures)) { renderCaptures(); renderRecent(); renderEvents(); }
-    if (changed('people', snapshot.people)) renderPeople();
+    if (changed('people', [snapshot.people, snapshot.groups || []])) {
+      renderGroupFilter(); renderPeople();
+      if ($('groups-dialog').open && !state.groupsWorking) renderGroups();
+      if ($('person-dialog').open && !state.profileWorking) renderProfile(false);
+    }
+    onlineButton($('manage-groups'));
     if (changed('events', snapshot.events)) renderEvents();
     if (changed('integrations', [snapshot.integrations, snapshot.settings.axis_events_enabled, snapshot.settings.webhook_enabled])) renderIntegrations();
     if (!state.settingsDirty && changed('settings', snapshot.settings)) fillSettings(snapshot.settings);
     const total = status.captures_count ?? snapshot.captures.length;
     $('capture-storage').textContent = 'Newest ' + snapshot.captures.length + ' of ' + integer(total) + ' captures · ' + bytes(status.storage_bytes) + ' / ' + bytes(status.storage_limit_bytes) + ' · up to ' + snapshot.settings.retention_days + ' days';
+    const policy = status.capture_policy;
+    $('capture-policy-summary').hidden = !policy;
+    if (policy) $('capture-policy-summary').textContent = 'Clear captures only · Since app start: ' + integer(policy.saved) + ' saved, ' + integer(policy.quality_rejected) + ' observations rejected for quality, ' + integer(policy.duplicates_suppressed) + ' repeats suppressed. Earlier history is retained.';
     onlineButton($('clear-captures'), !total);
     onlineButton($('clear-events'), !snapshot.events.length);
     onlineButton($('export-events'), !snapshot.events.length);
     onlineButton($('export-gallery'), !snapshot.people.length);
     onlineButton($('import-gallery'));
     updateSelection();
-    requestFrame(snapshot);
-    updateStreamHealth(snapshot);
+    if (isAnalysisView()) { requestFrame(snapshot); updateStreamHealth(snapshot); }
+    else {
+      const fresh = status.running && (number(status.frame_age_seconds) === null || status.frame_age_seconds < 5);
+      if (fresh) renderOverlays(snapshot.faces, false);
+      else { $('face-overlays').replaceChildren(); $('live-face-list').replaceChildren(node('span', 'muted small', 'Waiting for recent analysis results.')); }
+      $('frame-timestamp').textContent = (fresh ? 'Latest analysis ' : 'Last analysis ') + time(status.frame_at);
+    }
     syncButtons();
   }
 
   function updateStreamHealth(snapshot) {
-    if (!state.connected || $('pause-preview').checked) return;
+    if (!isAnalysisView() || !state.connected || $('pause-preview').checked) return;
     if (number(snapshot.status.frame_age_seconds) !== null && snapshot.status.frame_age_seconds >= 5) {
       $('stream-status').textContent = 'STALE FRAME';
       $('stream-status').className = 'tiny-badge offline';
@@ -444,7 +807,7 @@
   }
 
   function requestFrame(snapshot) {
-    if (document.hidden || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
+    if (!isAnalysisView() || !state.connected || document.hidden || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
     const sequence = snapshot.status.frame_seq;
     if (sequence === undefined || sequence === null || sequence === state.displayedSeq) return;
     state.requestedFrame = snapshot;
@@ -454,10 +817,11 @@
   async function loadFrame() {
     const snapshot = state.requestedFrame;
     state.requestedFrame = null;
-    if (!snapshot || $('pause-preview').checked || document.hidden) return;
+    if (!snapshot || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden) return;
     state.frameLoading = true;
     const generation = state.frameGeneration;
     const controller = new AbortController();
+    state.frameController = controller;
     const timeout = setTimeout(() => controller.abort(), 8000);
     let objectUrl;
     try {
@@ -468,7 +832,7 @@
       const decoded = new Image();
       decoded.src = objectUrl;
       await decoded.decode();
-      if (generation !== state.frameGeneration || $('pause-preview').checked || document.hidden || !state.connected) return;
+      if (generation !== state.frameGeneration || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden || !state.connected) return;
       const previous = state.frameUrl;
       state.frameUrl = objectUrl;
       objectUrl = null;
@@ -484,7 +848,7 @@
       $('stream-status').className = 'tiny-badge live';
       if (previous) URL.revokeObjectURL(previous);
     } catch (_) {
-      if (state.connected && !$('pause-preview').checked) {
+      if (generation === state.frameGeneration && isAnalysisView() && state.connected && !$('pause-preview').checked) {
         $('stream-status').textContent = 'RETRYING';
         $('stream-status').className = 'tiny-badge offline';
         if (!state.frameUrl) {
@@ -495,17 +859,18 @@
     } finally {
       clearTimeout(timeout);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (state.frameController === controller) state.frameController = null;
       state.frameLoading = false;
       if (state.requestedFrame && state.requestedFrame.status.frame_seq !== state.displayedSeq) loadFrame();
     }
   }
 
-  function renderOverlays(faces) {
+  function renderOverlays(faces, withBoxes = true) {
     const fragment = document.createDocumentFragment();
     const labels = document.createDocumentFragment();
     for (const face of faces) {
       const box = face.bbox || {};
-      if ([box.x, box.y, box.w, box.h].every((value) => number(value) !== null)) {
+      if (withBoxes && [box.x, box.y, box.w, box.h].every((value) => number(value) !== null)) {
         const x = clamp(box.x, 0, 1), y = clamp(box.y, 0, 1);
         const overlay = node('div', 'face-box ' + faceClass(face));
         overlay.style.left = x * 100 + '%'; overlay.style.top = y * 100 + '%';
@@ -577,7 +942,7 @@
       }
       body.append(scores);
       const quality = capture.quality || {};
-      const qualityText = qualityReasons(capture).length ? qualityReasons(capture).join(', ').replaceAll('_', ' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + ' px face · Sharpness ' + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : eligible(capture) ? 'Available for enrollment' : 'Not eligible for enrollment';
+      const qualityText = !eligible(capture) ? enrollmentReasons(capture).join(' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + ' px face · Sharpness ' + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : 'Available for enrollment';
       body.append(node('p', 'capture-quality', qualityText));
       const actions = node('div', 'capture-actions');
       const register = onlineButton(node('button', 'button secondary', 'Register face'), !eligible(capture)); register.type = 'button';
@@ -603,22 +968,28 @@
   function renderPeople() {
     const people = state.snapshot?.people || [];
     const query = $('people-search').value.trim().toLocaleLowerCase();
-    const shown = people.filter((person) => String(person.name || '').toLocaleLowerCase().includes(query));
+    const shown = filterPeople(people, query, $('people-group-filter').value);
     $('people-summary').textContent = integer(people.length) + ' people · ' + integer(people.reduce((total, person) => total + (Number(person.templates) || 0), 0)) + ' references';
-    if (!shown.length) { emptyState($('people-grid'), 'people', people.length ? 'No matching people' : 'No one registered yet', people.length ? 'Try another name.' : 'Register a clear face from Face captures to create your first person.'); return; }
+    if (!shown.length) { emptyState($('people-grid'), 'people', people.length ? 'No matching people' : 'No one registered yet', people.length ? 'Try another name or group.' : 'Register a clear face from Face captures to create your first person.'); return; }
     const fragment = document.createDocumentFragment();
     for (const person of shown) {
       const card = node('article', 'person-card');
       const heading = node('div', 'person-card-top');
       const avatar = node('div', 'person-avatar', String(person.name || '?').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toLocaleUpperCase());
-      if (person.portrait_url) { const portrait = image('portrait', person.id, 'Reference portrait for ' + person.name); portrait.addEventListener('error', () => portrait.remove(), {once: true}); avatar.append(portrait); }
+      const primary = primaryReference(person);
+      if (primary || person.portrait_url) { const portrait = image(primary ? 'reference' : 'portrait', primary ? primary.id : person.id, 'Reference portrait for ' + person.name); portrait.addEventListener('error', () => portrait.remove(), {once: true}); avatar.append(portrait); }
       const title = node('div'); title.append(node('h3', '', person.name || 'Unnamed person'), node('p', 'muted', integer(person.templates) + ' saved reference' + (person.templates === 1 ? '' : 's')));
       heading.append(avatar, title);
       const footer = node('div', 'person-card-bottom');
       footer.append(node('span', 'muted small', person.created_at ? 'Added ' + time(person.created_at, true) : 'Stored on this camera'));
       const manage = onlineButton(node('button', 'button secondary', 'Manage')); manage.type = 'button'; manage.setAttribute('aria-label', 'Manage ' + person.name); manage.addEventListener('click', () => openPerson(person.id)); footer.append(manage);
       manage.dataset.focusKey = 'manage-' + person.id;
-      card.append(heading, footer); fragment.append(card);
+      card.append(heading);
+      const labels = node('div', 'person-group-tags');
+      const groups = (state.snapshot.groups || []).filter((group) => (person.group_ids || []).includes(group.id));
+      if (groups.length) for (const group of groups) labels.append(node('span', 'group-tag', group.name));
+      else labels.append(node('span', 'ungrouped-label', 'Ungrouped'));
+      card.append(labels, footer); fragment.append(card);
     }
     replaceList($('people-grid'), fragment);
   }
@@ -707,9 +1078,10 @@
   function buildSettings() {
     for (const [container, key, title, type, min, max, step, description] of fieldDefinitions) {
       const label = node('label', type === 'checkbox' ? 'checkbox-field' : 'field');
-      const input = node('input'); input.id = 'setting-' + key; input.name = key; input.type = type; input.disabled = true;
+      const input = node(type === 'select' ? 'select' : 'input'); input.id = 'setting-' + key; input.name = key; if (type !== 'select') input.type = type; input.disabled = true;
       input.dataset.setting = key;
       if (type === 'number') { input.min = min; input.max = max; input.step = step; input.required = true; }
+      if (key === 'detector_width') for (const size of [320, 480, 640]) { const option = node('option', '', size + ' px'); option.value = String(size); input.append(option); }
       if (type === 'url') { input.placeholder = 'https://your-server.example/events'; input.maxLength = 2048; label.classList.add('full-span'); }
       if (type === 'checkbox') { const copy = node('span', 'checkbox-copy'); copy.append(node('strong', '', title), node('small', '', description)); label.append(input, copy); }
       else label.append(node('span', '', title), input, node('small', '', description));
@@ -749,7 +1121,7 @@
       const payload = {};
       for (const [, key, , type] of fieldDefinitions) {
         const input = $('setting-' + key);
-        const value = type === 'checkbox' ? input.checked : type === 'number' ? Number(input.value) : input.value.trim();
+        const value = type === 'checkbox' ? input.checked : type === 'number' || type === 'select' ? Number(input.value) : input.value.trim();
         if (value !== state.savedSettings[key]) payload[key] = value;
       }
       if ($('setting-webhook_token').value) payload.webhook_token = $('setting-webhook_token').value;
@@ -778,7 +1150,7 @@
     if (capture.person_id && state.snapshot.people.some((person) => person.id === capture.person_id)) { $('enroll-mode').value = 'existing'; $('enroll-person').value = capture.person_id; }
     const unsuitable = captures.filter((item) => !eligible(item));
     $('enroll-quality').hidden = !unsuitable.length;
-    $('enroll-quality').textContent = unsuitable.length ? 'This selection does not pass the enrollment quality checks. Choose a clearer face capture with a larger, sharper face.' : '';
+    $('enroll-quality').textContent = unsuitable.length ? 'Cannot save this selection as a reference. ' + [...new Set(unsuitable.flatMap(enrollmentReasons))].join(' ') + ' Older quality-check captures may still be in history; they cannot be used for enrollment.' : '';
     onlineButton($('enroll-submit'), !!unsuitable.length);
     setError('enroll-error', ''); updateEnrollMode(); $('enroll-dialog').showModal();
   }
@@ -791,6 +1163,9 @@
 
   async function enroll(event) {
     event.preventDefault();
+    if (!state.connected || !state.enrollIds.length || state.enrollIds.some((id) => !eligible(state.snapshot?.captures.find((capture) => capture.id === id) || {}))) {
+      setError('enroll-error', 'Select a current capture that passes the enrollment quality checks.'); return;
+    }
     if (!$('enroll-form').reportValidity()) return;
     await busy($('enroll-submit'), async () => {
       const payload = {capture_ids: state.enrollIds};
@@ -809,15 +1184,256 @@
     }, 'enroll-error');
   }
 
-  function openPerson(id) {
-    const person = state.snapshot.people.find((item) => item.id === id);
-    if (!person) return;
-    state.personId = id; $('person-name').value = person.name;
-    $('person-detail').textContent = integer(person.templates) + ' reference' + (person.templates === 1 ? '' : 's') + ' stored. Add references by selecting another face capture and choosing this person.';
-    $('person-references').replaceChildren();
-    if (person.portrait_url) $('person-references').append(image('portrait', person.id, 'Saved portrait for ' + person.name));
-    onlineButton($('delete-person')); onlineButton($('rename-person')); setError('person-error', ''); $('person-dialog').showModal();
+  // BEGIN PEOPLE HELPERS
+  function filterPeople(people, query, groupId) {
+    const search = String(query || '').trim().toLocaleLowerCase();
+    return people.filter((person) => String(person.name || '').toLocaleLowerCase().includes(search) &&
+      (!groupId || (groupId === 'ungrouped' ? !(person.group_ids || []).length : (person.group_ids || []).includes(groupId))));
   }
+
+  function primaryReference(person) {
+    return (person.references || []).find((reference) => reference.primary && reference.has_image) ||
+      (person.references || []).find((reference) => reference.has_image) || null;
+  }
+
+  function profilePayload(id, name, groupIds, availableGroups) {
+    const displayName = String(name || '').trim();
+    if (!displayName) throw new Error('Enter the person’s name.');
+    if (displayName.length > 96 || /[\x00-\x1f\x7f]/.test(displayName)) throw new Error('Use a display name of 1 to 96 characters without control characters.');
+    const existing = new Set(availableGroups.map((group) => group.id));
+    const selected = [...new Set(groupIds)];
+    if (selected.some((group) => !existing.has(group))) throw new Error('A selected group no longer exists. Review the person’s groups and try again.');
+    return {id, name: displayName, group_ids: selected};
+  }
+
+  async function prepareReferencePhoto(file) {
+    const supportedMime = /^image\/(jpeg|png|webp)$/i.test(file?.type || '');
+    const supportedName = /\.(jpe?g|png|webp)$/i.test(file?.name || '');
+    if (!file || (!supportedMime && (file.type || !supportedName))) throw new Error('Choose a JPEG, PNG, or WebP photo.');
+    if (!Number.isFinite(file.size) || file.size <= 0 || file.size > 12 * 1024 * 1024) throw new Error('Choose a photo smaller than 12 MiB.');
+    let bitmap;
+    try { bitmap = await createImageBitmap(file, {imageOrientation: 'from-image'}); }
+    catch (_) { throw new Error('This photo could not be opened. Save it as a JPEG or PNG and try again.'); }
+    try {
+      if (!Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height) || bitmap.width < 64 || bitmap.height < 64 || bitmap.width * bitmap.height > 40000000) {
+        throw new Error('Choose a photo at least 64 × 64 pixels and no larger than 40 megapixels.');
+      }
+      const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('This browser cannot prepare the photo. Try an up-to-date browser.');
+      context.fillStyle = '#ffffff'; context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const encode = (quality) => new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      let blob = await encode(0.92);
+      if (blob && blob.size > 2 * 1024 * 1024) blob = await encode(0.82);
+      if (!blob || blob.type !== 'image/jpeg' || !blob.size || blob.size > 2 * 1024 * 1024) throw new Error('This photo is too large to upload. Choose a smaller photo.');
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      return {blob, image_base64: btoa(binary), width: canvas.width, height: canvas.height};
+    } finally { bitmap.close(); }
+  }
+  // END PEOPLE HELPERS
+
+  // BEGIN PEOPLE CONTROLS
+  function renderGroupFilter() {
+    const filter = $('people-group-filter'); const previous = filter.value;
+    const options = [['', 'All groups'], ['ungrouped', 'Ungrouped'], ...(state.snapshot?.groups || []).map((group) => [group.id, group.name])];
+    filter.replaceChildren(...options.map(([id, name]) => { const option = node('option', '', name); option.value = id; return option; }));
+    filter.value = options.some(([id]) => id === previous) ? previous : '';
+  }
+
+  function currentPerson() { return state.snapshot?.people.find((item) => item.id === state.personId); }
+
+  function applyPeopleMutation(result) {
+    if (!state.snapshot) return;
+    if (Array.isArray(result.people)) state.snapshot.people = result.people;
+    if (Array.isArray(result.groups)) state.snapshot.groups = result.groups;
+    delete state.renderKeys.people;
+    renderGroupFilter(); renderPeople();
+    if ($('groups-dialog').open) renderGroups();
+    if ($('person-dialog').open) renderProfile(false);
+    requestRefresh();
+  }
+
+  function clearPhotoSelection() {
+    state.photoGeneration += 1;
+    if (state.photoUpload?.url) URL.revokeObjectURL(state.photoUpload.url);
+    state.photoUpload = null;
+    $('photo-upload-preview').removeAttribute('src'); $('photo-upload-preview').hidden = true;
+    $('photo-upload-panel').hidden = true; $('person-photo-file').value = '';
+    onlineButton($('person-upload-photo'), true);
+  }
+
+  function syncProfileControls() {
+    const person = currentPerson();
+    const unavailable = state.profileWorking || !person;
+    $('person-dialog').setAttribute('aria-busy', String(state.profileWorking));
+    $('person-dialog').querySelectorAll('button').forEach((button) => {
+      if (button.hasAttribute('data-close-dialog') || button.id === 'person-cancel-photo') button.disabled = state.profileWorking;
+      else onlineButton(button, unavailable || button.dataset.profileUnavailable === 'true');
+    });
+    $('person-dialog').querySelectorAll('input').forEach((input) => { input.disabled = unavailable || !state.connected; });
+    onlineButton($('person-add-photo'), unavailable || Number(person?.templates) >= 20);
+    onlineButton($('person-upload-photo'), unavailable || !state.photoUpload || Number(person?.templates) >= 20);
+  }
+
+  function renderProfile(resetFields) {
+    const person = currentPerson();
+    if (!person) { setError('person-error', 'This person is no longer registered. Close this profile and refresh the people list.'); syncProfileControls(); return; }
+    const selected = resetFields ? new Set(person.group_ids || []) : new Set([...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value));
+    if (resetFields) { $('person-name').value = person.name; state.profileDirty = false; }
+    $('person-title').textContent = person.name;
+    $('person-detail').textContent = integer(person.templates) + ' of 20 reference slots used. Add a photo or select another face capture to improve this person’s references.';
+    const primary = primaryReference(person);
+    $('person-portrait').replaceChildren();
+    if (primary || person.portrait_url) $('person-portrait').append(image(primary ? 'reference' : 'portrait', primary ? primary.id : person.id, 'Profile photo for ' + person.name));
+    else $('person-portrait').append(icon('face'), node('span', '', 'No profile photo'), node('small', '', 'Add a photo below'));
+    const groups = state.snapshot.groups || [];
+    const choices = groups.map((group) => {
+      const label = node('label', 'group-choice'); const input = node('input');
+      input.type = 'checkbox'; input.value = group.id; input.checked = selected.has(group.id);
+      input.addEventListener('change', () => { state.profileDirty = true; });
+      label.append(input, node('span', '', group.name)); return label;
+    });
+    $('person-groups').replaceChildren(...(choices.length ? choices : [node('span', 'muted small', 'No groups yet. Create one to organize people.')]));
+    const refs = person.references || [];
+    const fragment = document.createDocumentFragment();
+    for (const reference of refs) {
+      const card = node('article', 'reference-card');
+      const photo = node('div', 'reference-photo');
+      if (reference.has_image) photo.append(image('reference', reference.id, 'Saved reference for ' + person.name));
+      else photo.append(icon('face'), node('span', '', 'Imported reference'), node('small', '', 'Original photo not stored'));
+      const caption = node('div', 'reference-caption');
+      caption.append(node('span', reference.primary ? 'reference-primary' : 'muted small', reference.primary ? 'Profile photo' : reference.has_image ? 'Recognition reference' : 'Recognition reference only'));
+      const actions = node('div', 'reference-actions');
+      if (reference.has_image && !reference.primary) {
+        const primaryButton = node('button', 'button secondary', 'Use as profile'); primaryButton.type = 'button';
+        primaryButton.setAttribute('aria-label', 'Use this reference as profile photo for ' + person.name);
+        primaryButton.addEventListener('click', () => profileWork(primaryButton, async () => {
+          applyPeopleMutation(await api('person_reference_primary', {person_id: person.id, reference_id: reference.id})); toast('Profile photo updated.');
+        }));
+        actions.append(primaryButton);
+      }
+      const remove = node('button', 'icon-button', ''); remove.type = 'button'; remove.append(icon('trash'));
+      remove.title = person.templates <= 1 ? 'Keep at least one recognition reference' : 'Remove this reference';
+      remove.setAttribute('aria-label', remove.title); remove.dataset.profileUnavailable = person.templates <= 1 ? 'true' : 'false';
+      remove.addEventListener('click', () => confirm('Remove recognition reference?', 'Remove this saved reference from ' + person.name + '? It will no longer be used for face comparison. The person and their other references will remain.', 'Remove reference', async () => {
+        const result = await api('person_reference_delete', {person_id: person.id, reference_id: reference.id});
+        applyPeopleMutation(result); toast('Reference removed.');
+      }));
+      actions.append(remove); caption.append(actions); card.append(photo, caption); fragment.append(card);
+    }
+    if (!refs.length) fragment.append(node('p', 'muted small', 'This person has saved recognition data. Add a photo to show a profile portrait.'));
+    $('person-references').replaceChildren(fragment);
+    syncProfileControls();
+  }
+
+  function openPerson(id) {
+    if (!state.snapshot?.people.some((item) => item.id === id)) return;
+    clearPhotoSelection(); state.personId = id; state.profileWorking = false; state.profileDirty = false;
+    setError('person-error', ''); renderProfile(true); $('person-dialog').showModal();
+  }
+
+  async function profileWork(button, work) {
+    if (state.profileWorking || !state.connected || !currentPerson()) return;
+    state.profileWorking = true; syncProfileControls();
+    try { await busy(button, work, 'person-error'); }
+    finally { state.profileWorking = false; syncProfileControls(); }
+  }
+
+  async function selectPersonPhoto(event) {
+    const file = event.target.files[0]; event.target.value = ''; if (!file || !currentPerson()) return;
+    clearPhotoSelection(); setError('person-error', '');
+    const generation = state.photoGeneration; const personId = state.personId;
+    $('photo-upload-panel').hidden = false; $('photo-upload-title').textContent = 'Preparing photo…';
+    $('photo-upload-detail').textContent = 'Opening the selected image.';
+    try {
+      const prepared = await prepareReferencePhoto(file);
+      if (generation !== state.photoGeneration || personId !== state.personId || !$('person-dialog').open) return;
+      const url = URL.createObjectURL(prepared.blob); state.photoUpload = {...prepared, url};
+      $('photo-upload-preview').src = url; $('photo-upload-preview').hidden = false;
+      $('photo-upload-title').textContent = 'Ready to add for ' + currentPerson().name;
+      $('photo-upload-detail').textContent = prepared.width + ' × ' + prepared.height + ' pixels · The accepted photo becomes the profile photo.';
+      syncProfileControls();
+    } catch (error) {
+      if (generation !== state.photoGeneration) return;
+      clearPhotoSelection(); setError('person-error', error.message);
+    }
+  }
+
+  async function uploadPersonPhoto() {
+    if (!state.photoUpload) return;
+    const personId = state.personId; const imageBase64 = state.photoUpload.image_base64;
+    await profileWork($('person-upload-photo'), async () => {
+      $('photo-upload-title').textContent = 'Checking and adding photo…';
+      $('photo-upload-detail').textContent = 'The camera is checking face quality and creating the reference. This can take several seconds.';
+      try {
+        const result = await api('person_upload', {person_id: personId, image_base64: imageBase64});
+        clearPhotoSelection(); applyPeopleMutation(result); toast('Reference photo added. Future observations will use this reference.');
+      } catch (error) { $('photo-upload-title').textContent = 'Photo was not confirmed'; $('photo-upload-detail').textContent = 'Review the message below before trying again.'; throw error; }
+    });
+  }
+
+  async function savePerson(event) {
+    event.preventDefault(); if (!$('person-form').reportValidity()) return;
+    await profileWork($('rename-person'), async () => {
+      const payload = profilePayload(state.personId, $('person-name').value,
+        [...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value), state.snapshot.groups || []);
+      applyPeopleMutation(await api('person_update', payload)); renderProfile(true); toast('Profile saved.');
+    });
+  }
+
+  function resetGroupEditor() {
+    state.groupEditId = null; $('group-name').value = ''; $('group-name-label').textContent = 'New group name';
+    $('group-save').textContent = 'Create group'; $('group-cancel-edit').hidden = true; setError('groups-error', '');
+  }
+
+  function syncGroupControls() {
+    $('groups-dialog').setAttribute('aria-busy', String(state.groupsWorking));
+    $('groups-dialog').querySelectorAll('button').forEach((button) => {
+      if (button.hasAttribute('data-close-dialog')) button.disabled = state.groupsWorking;
+      else onlineButton(button, state.groupsWorking || (!state.groupEditId && button.id === 'group-save' && (state.snapshot?.groups || []).length >= 50));
+    });
+    $('group-name').disabled = state.groupsWorking || !state.connected;
+  }
+
+  function renderGroups() {
+    const groups = state.snapshot?.groups || []; const fragment = document.createDocumentFragment();
+    if (!groups.length) fragment.append(node('p', 'muted groups-empty', 'No groups yet. Create your first group above.'));
+    for (const group of groups) {
+      const row = node('article', 'group-row'); const description = node('div', 'group-row-description');
+      const members = Number(group.member_count) || 0;
+      description.append(node('h3', '', group.name), node('span', 'muted small', integer(members) + ' ' + (members === 1 ? 'person' : 'people')));
+      const actions = node('div', 'toolbar-actions');
+      const rename = node('button', 'button secondary', 'Rename'); rename.type = 'button'; rename.setAttribute('aria-label', 'Rename group ' + group.name);
+      rename.addEventListener('click', () => { state.groupEditId = group.id; $('group-name').value = group.name; $('group-name-label').textContent = 'Group name'; $('group-save').textContent = 'Save group'; $('group-cancel-edit').hidden = false; setError('groups-error', ''); syncGroupControls(); $('group-name').focus(); });
+      const remove = node('button', 'icon-button'); remove.type = 'button'; remove.append(icon('trash')); remove.setAttribute('aria-label', 'Delete group ' + group.name);
+      remove.addEventListener('click', () => confirm('Delete group?', 'Delete the group “' + group.name + '” and remove it from its members? Registered people and all their photos will remain.', 'Delete group', async () => {
+        applyPeopleMutation(await api('group_delete', {id: group.id}));
+        if (state.groupEditId === group.id) resetGroupEditor(); syncGroupControls(); toast('Group deleted. Registered people are unchanged.');
+      }));
+      actions.append(rename, remove); row.append(description, actions); fragment.append(row);
+    }
+    $('groups-list').replaceChildren(fragment); syncGroupControls();
+  }
+
+  function openGroups() { resetGroupEditor(); renderGroups(); $('groups-dialog').showModal(); }
+
+  async function saveGroup(event) {
+    event.preventDefault(); if (state.groupsWorking || !$('group-form').reportValidity() || !state.connected) return;
+    const name = $('group-name').value.trim(); const editId = state.groupEditId;
+    state.groupsWorking = true; syncGroupControls();
+    try { await busy($('group-save'), async () => {
+      if (!name) throw new Error('Enter a group name.');
+      const payload = {name}; if (editId) payload.id = editId;
+      applyPeopleMutation(await api('group_save', payload)); resetGroupEditor(); toast(editId ? 'Group renamed.' : 'Group created. Assign people from their profile.');
+    }, 'groups-error'); } finally { state.groupsWorking = false; syncGroupControls(); }
+  }
+  // END PEOPLE CONTROLS
 
   function confirm(title, message, label, action, kind = 'danger') {
     $('confirm-title').textContent = title; $('confirm-message').textContent = message; $('confirm-submit').textContent = label;
@@ -872,18 +1488,24 @@
     document.querySelector('.skip-link').addEventListener('click', (event) => { event.preventDefault(); $('main').focus(); });
     window.addEventListener('hashchange', navigate);
     $('reconnect-button').addEventListener('click', requestRefresh);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) requestRefresh(); });
-    $('pause-preview').addEventListener('change', () => {
-      state.frameGeneration += 1;
-      if ($('pause-preview').checked) { $('stream-status').textContent = 'PREVIEW PAUSED'; $('stream-status').className = 'tiny-badge'; }
-      else { state.displayedSeq = null; if (state.snapshot) requestFrame(state.snapshot); }
-    });
+    document.addEventListener('visibilitychange', () => { syncPreview(); if (!document.hidden) requestRefresh(); });
+    $('pause-preview').addEventListener('change', () => syncPreview(true));
+    $('preview-mode').addEventListener('change', () => syncPreview(true));
+    $('preview-resolution').addEventListener('change', () => syncPreview(true));
+    $('preview-reconnect').addEventListener('click', () => { $('pause-preview').checked = false; syncPreview(true); requestRefresh(); });
+    window.addEventListener('pagehide', () => { cancelAnalysisFrame(); cameraPreview.stop(); });
+    window.addEventListener('pageshow', () => syncPreview());
     document.querySelectorAll('[data-capture-filter]').forEach((button) => button.addEventListener('click', () => {
       state.captureFilter = button.dataset.captureFilter;
       document.querySelectorAll('[data-capture-filter]').forEach((item) => { const active = item === button; item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active)); });
       renderCaptures();
     }));
     $('people-search').addEventListener('input', renderPeople);
+    $('people-group-filter').addEventListener('change', renderPeople);
+    $('manage-groups').addEventListener('click', openGroups);
+    $('profile-manage-groups').addEventListener('click', openGroups);
+    $('group-form').addEventListener('submit', saveGroup);
+    $('group-cancel-edit').addEventListener('click', () => { resetGroupEditor(); syncGroupControls(); });
     $('register-selected').addEventListener('click', () => openEnrollment([...state.selected]));
     $('clear-selection').addEventListener('click', () => { state.selected.clear(); renderCaptures(); updateSelection(); });
     $('clear-captures').addEventListener('click', () => confirm('Clear capture history?', 'This deletes the camera’s saved face captures. Registered people and their saved references remain available.', 'Clear captures', async () => { await api('captures_clear', {}); state.selected.clear(); requestRefresh(); toast('Capture history cleared.'); }));
@@ -894,13 +1516,15 @@
     $('gallery-file').addEventListener('change', importGallery);
     $('enroll-mode').addEventListener('change', updateEnrollMode);
     $('enroll-form').addEventListener('submit', enroll);
-    $('person-form').addEventListener('submit', (event) => {
-      event.preventDefault(); if (!$('person-form').reportValidity()) return;
-      busy($('rename-person'), async () => {
-        const name = $('person-name').value.trim(); if (!name) throw new Error('Enter the person’s name.');
-        await api('person_update', {id: state.personId, name}); $('person-dialog').close(); toast('Person name updated.'); requestRefresh();
-      }, 'person-error');
-    });
+    $('person-form').addEventListener('submit', savePerson);
+    $('person-name').addEventListener('input', () => { state.profileDirty = true; });
+    $('person-add-photo').addEventListener('click', () => $('person-photo-file').click());
+    $('person-photo-file').addEventListener('change', selectPersonPhoto);
+    $('person-upload-photo').addEventListener('click', uploadPersonPhoto);
+    $('person-cancel-photo').addEventListener('click', clearPhotoSelection);
+    $('person-dialog').addEventListener('cancel', (event) => { if (state.profileWorking) event.preventDefault(); });
+    $('groups-dialog').addEventListener('cancel', (event) => { if (state.groupsWorking) event.preventDefault(); });
+    $('person-dialog').addEventListener('close', () => { clearPhotoSelection(); state.profileDirty = false; });
     $('delete-person').addEventListener('click', () => {
       const id = state.personId; const person = state.snapshot.people.find((item) => item.id === id);
       confirm('Delete registered person?', 'Delete ' + (person?.name || 'this person') + ' and all of their references? Future observations will no longer match this entry.', 'Delete person', async () => { await api('person_delete', {id}); $('person-dialog').close(); toast('Person and references deleted.'); requestRefresh(); });
@@ -909,7 +1533,7 @@
     $('confirm-submit').addEventListener('click', confirmSubmit);
     $('settings-form').addEventListener('submit', saveSettings);
     $('discard-settings').addEventListener('click', () => { if (state.snapshot) fillSettings(state.snapshot.settings); });
-    window.addEventListener('beforeunload', (event) => { if (state.settingsDirty) { event.preventDefault(); event.returnValue = ''; } });
+    window.addEventListener('beforeunload', (event) => { if (state.settingsDirty || state.profileDirty) { event.preventDefault(); event.returnValue = ''; } });
   }
 
   buildSettings(); bind(); navigate(); poll();

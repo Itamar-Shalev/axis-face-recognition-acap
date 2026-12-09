@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Itamar Shalev
 #include "lab_runtime.hpp"
 #include "identity_decision.hpp"
+#include "capture_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -30,8 +32,9 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 constexpr std::uint64_t MiB = 1024U * 1024U;
 constexpr const char* ModelHash = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
-constexpr std::size_t Dimension = 128, MaxPeople = 100, MaxTemplates = 500;
+constexpr std::size_t Dimension = 128, MaxPeople = 100, MaxTemplates = 500, MaxGroups = 50;
 constexpr std::size_t MaxJpeg = 32768;
+constexpr std::size_t MaxUploadJpeg = 2 * MiB;
 
 class RequestError : public std::runtime_error {
 public:
@@ -81,7 +84,7 @@ std::string text_field(const Json& object, const char* field, std::size_t limit 
         invalid(std::string(field) + " is too long or contains invalid characters.");
     return value;
 }
-std::string name_field(const Json& object) {
+std::string name_field(const Json& object, bool reserve_unknown = true) {
     const auto name = text_field(object, "name", 96);
     if (name.empty() || name.front() == ' ' || name.back() == ' ')
         invalid("Use a nonempty name without leading or trailing spaces.");
@@ -89,7 +92,7 @@ std::string name_field(const Json& object) {
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : static_cast<char>(c);
     });
-    if (lower == "unknown") invalid("Unknown is reserved for unmatched faces.");
+    if (reserve_unknown && lower == "unknown") invalid("Unknown is reserved for unmatched faces.");
     // nlohmann checks UTF-8 on serialization. Reject controls and bidi format
     // marks as well, so names cannot forge logs or reorder interface labels.
     for (std::size_t i = 0; i < name.size();) {
@@ -183,9 +186,9 @@ std::string encode64(const std::string& input) {
     }
     return output;
 }
-std::string decode64(const std::string& input) {
-    if (input.empty() || input.size() > (MaxJpeg + 2) / 3 * 4 || input.size() % 4 != 0)
-        invalid("A backup reference image exceeds the supported size.");
+std::string decode64(const std::string& input, std::size_t limit = MaxJpeg) {
+    if (input.empty() || input.size() > (limit + 2) / 3 * 4 || input.size() % 4 != 0)
+        invalid("The reference image is empty or exceeds the supported size.");
     const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string output;
     for (std::size_t i = 0; i < input.size(); i += 4) {
@@ -193,29 +196,35 @@ std::string decode64(const std::string& input) {
         unsigned pad = 0;
         for (std::size_t j = 0; j < 4; ++j) {
             if (input[i + j] == '=') {
-                if (i + 4 != input.size() || j < 2) invalid("Invalid backup image encoding.");
+                if (i + 4 != input.size() || j < 2) invalid("Invalid image encoding.");
                 ++pad;
             } else {
                 const auto pos = alphabet.find(input[i + j]);
-                if (pos == std::string::npos || pad) invalid("Invalid backup image encoding.");
+                if (pos == std::string::npos || pad) invalid("Invalid image encoding.");
                 v[j] = static_cast<unsigned>(pos);
             }
         }
+        if ((pad == 1 && (v[2] & 3U)) || (pad == 2 && (v[1] & 15U)))
+            invalid("Invalid image encoding padding.");
         output += static_cast<char>((v[0] << 2U) | (v[1] >> 4U));
         if (pad < 2) output += static_cast<char>((v[1] << 4U) | (v[2] >> 2U));
         if (!pad) output += static_cast<char>((v[2] << 6U) | v[3]);
     }
-    if (output.size() > MaxJpeg || output.size() < 4 ||
+    if (output.size() > limit || output.size() < 4 ||
         static_cast<unsigned char>(output[0]) != 0xff || static_cast<unsigned char>(output[1]) != 0xd8 ||
         static_cast<unsigned char>(output[output.size() - 2]) != 0xff ||
         static_cast<unsigned char>(output.back()) != 0xd9)
-        invalid("Backup portraits must contain bounded JPEG images.");
+        invalid("Reference images must contain bounded JPEG images.");
     return output;
 }
 Json defaults() {
-    return {{"detection_threshold", .8}, {"match_threshold", .5}, {"match_margin", .05},
+    return {{"analysis_fps", 15}, {"cpu_threads", 4}, {"detector_width", 640}, {"max_identity_faces", 5},
+        {"detection_threshold", .8}, {"match_threshold", .5}, {"match_margin", .05},
         {"min_face_pixels", 80}, {"min_eye_distance", 24}, {"min_blur", 35},
         {"confirm_frames", 2}, {"event_cooldown_seconds", 10}, {"capture_interval_seconds", 5},
+        {"capture_min_detection_score", .90}, {"capture_min_face_pixels", 100},
+        {"capture_min_eye_distance", 32}, {"capture_min_sharpness", 60},
+        {"capture_confirm_frames", 3}, {"capture_duplicate_seconds", 30},
         {"retention_days", 90}, {"max_captures", 2000}, {"max_storage_mb", 128},
         {"webhook_enabled", false}, {"webhook_url", ""}, {"webhook_token", ""},
         {"axis_events_enabled", true}};
@@ -223,20 +232,28 @@ Json defaults() {
 Json validated_settings(Json previous, const Json& patch) {
     if (!patch.is_object()) invalid("Settings must be an object.");
     const std::map<std::string, std::pair<double, double>> bounds{
+        {"analysis_fps", {1, 15}}, {"cpu_threads", {1, 4}}, {"detector_width", {320, 640}},
+        {"max_identity_faces", {1, 20}},
         {"detection_threshold", {.5, .99}}, {"match_threshold", {.1, .99}}, {"match_margin", {0, .5}},
         {"min_face_pixels", {40, 400}}, {"min_eye_distance", {8, 160}}, {"min_blur", {0, 1000}},
         {"confirm_frames", {1, 10}}, {"event_cooldown_seconds", {1, 3600}},
         {"capture_interval_seconds", {2, 3600}}, {"retention_days", {1, 90}},
+        {"capture_min_detection_score", {.5, .99}}, {"capture_min_face_pixels", {40, 400}},
+        {"capture_min_eye_distance", {8, 160}}, {"capture_min_sharpness", {0, 1000}},
+        {"capture_confirm_frames", {1, 10}}, {"capture_duplicate_seconds", {0, 3600}},
         {"max_captures", {50, 10000}}, {"max_storage_mb", {16, 1024}}};
     for (auto it = patch.begin(); it != patch.end(); ++it) {
         const auto found = bounds.find(it.key());
         if (found != bounds.end()) {
             if (!it.value().is_number()) invalid(it.key() + " must be numeric.");
             const double value = it.value().get<double>();
-            const bool fractional = it.key() == "detection_threshold" || it.key() == "match_threshold" || it.key() == "match_margin";
+            const bool fractional = it.key() == "detection_threshold" || it.key() == "match_threshold" ||
+                it.key() == "match_margin" || it.key() == "capture_min_detection_score";
             if (!std::isfinite(value) || value < found->second.first || value > found->second.second ||
                 (!fractional && std::floor(value) != value))
                 invalid(it.key() + " is outside the supported range.");
+            if (it.key() == "detector_width" && value != 320 && value != 480 && value != 640)
+                invalid("detector_width must be 320, 480 or 640.");
             previous[it.key()] = fractional ? Json(value) : Json(static_cast<int>(value));
         } else if (it.key() == "webhook_enabled" || it.key() == "axis_events_enabled") {
             if (!it.value().is_boolean()) invalid(it.key() + " must be true or false.");
@@ -265,7 +282,7 @@ Json public_settings(Json settings) {
 }
 Json empty_gallery() {
     return {{"schema_version", 1}, {"model_sha256", ModelHash}, {"embedding_dimension", Dimension},
-        {"people", Json::array()}};
+        {"people", Json::array()}, {"groups", Json::array()}};
 }
 bool valid_embedding(const std::vector<float>& values) {
     if (values.size() != Dimension) return false;
@@ -276,6 +293,35 @@ bool valid_embedding(const std::vector<float>& values) {
     }
     return std::abs(std::sqrt(norm) - 1.0) <= .001;
 }
+std::string ascii_lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : static_cast<char>(c);
+    });
+    return value;
+}
+std::string created_field(const Json& object) {
+    const auto created = object.contains("created_at") ? text_field(object, "created_at", 64) : iso_time();
+    if (std::any_of(created.begin(), created.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+        invalid("Reference timestamps cannot contain controls.");
+    return created;
+}
+Json validated_group_ids(const Json& value, const std::set<std::string>& allowed) {
+    if (!value.is_array() || value.size() > MaxGroups) invalid("Invalid group membership list.");
+    std::set<std::string> selected;
+    Json output = Json::array();
+    for (const auto& entry : value) {
+        if (!entry.is_string()) invalid("Group identifiers must be text.");
+        const auto id = entry.get<std::string>();
+        if (!valid_id(id, 'g') || !allowed.count(id) || !selected.insert(id).second)
+            invalid("Select existing groups without duplicates.");
+        output.push_back(id);
+    }
+    return output;
+}
+// Reference metadata is aligned with templates. In 0.2.0–0.2.3, the images
+// array represented a suffix: legacy embeddings were imported first, then GUI
+// references appended an embedding and a JPEG together. Keep that relationship
+// when assigning stable identifiers to old, photograph-free references.
 Json validated_gallery(const Json& input) {
     if (!input.is_object() || !input.contains("schema_version") || !input.at("schema_version").is_number_integer() || input.at("schema_version") != 1 ||
         input.value("model_sha256", "") != ModelHash || !input.contains("embedding_dimension") ||
@@ -283,7 +329,18 @@ Json validated_gallery(const Json& input) {
         !input.contains("people") || !input.at("people").is_array() || input.at("people").size() > MaxPeople)
         invalid("This is not a compatible SFace enrollment gallery (schema 1, dimension 128).");
     Json output = empty_gallery();
-    std::set<std::string> names, ids, references;
+    const auto groups = input.value("groups", Json::array());
+    if (!groups.is_array() || groups.size() > MaxGroups) invalid("The gallery supports at most 50 groups.");
+    std::set<std::string> group_ids, group_names;
+    for (const auto& group : groups) {
+        if (!group.is_object()) invalid("Each group must be an object.");
+        const auto id = text_field(group, "id", 40);
+        const auto name = name_field(group, false);
+        if (!valid_id(id, 'g') || !group_ids.insert(id).second || !group_names.insert(ascii_lower(name)).second)
+            invalid("Group names and identifiers must be unique.");
+        output["groups"].push_back({{"id", id}, {"name", name}, {"created_at", created_field(group)}});
+    }
+    std::set<std::string> names, ids, reference_ids, image_ids;
     std::size_t count = 0;
     for (const auto& person : input.at("people")) {
         if (!person.is_object()) invalid("Each registered person must be an object.");
@@ -305,19 +362,55 @@ Json validated_gallery(const Json& input) {
         }
         count += templates.size();
         if (count > MaxTemplates) invalid("The gallery supports at most 500 reference templates.");
-        Json images = person.value("reference_images", Json::array());
+        auto images = person.value("reference_images", Json::array());
         if (!images.is_array() || images.size() > templates.size()) invalid("Invalid reference image list.");
-        for (const auto& ref : images) {
-            if (!ref.is_string() || !valid_id(ref.get<std::string>(), 'r') ||
-                !references.insert(ref.get<std::string>()).second) invalid("Invalid reference image identifier.");
+        Json refs = Json::array();
+        if (person.contains("references")) {
+            refs = person.at("references");
+            if (!refs.is_array() || refs.size() != templates.size()) invalid("Reference metadata must match the template list.");
+        } else {
+            for (std::size_t i = 0; i < templates.size(); ++i) {
+                const auto offset = templates.size() - images.size();
+                const auto image = i < offset ? std::string() : images.at(i - offset).get<std::string>();
+                refs.push_back({{"id", image.empty() ? new_id('r') : image}, {"image_id", image}});
+            }
         }
-        const auto created = person.contains("created_at") ? text_field(person, "created_at", 64) : iso_time();
-        if (std::any_of(created.begin(), created.end(), [](unsigned char c) { return c < 32 || c == 127; }))
-            invalid("Reference timestamps cannot contain controls.");
+        Json normalized_refs = Json::array(), normalized_images = Json::array();
+        std::string first_photo;
+        std::set<std::string> photographed_refs;
+        for (const auto& ref : refs) {
+            if (!ref.is_object()) invalid("Reference metadata must be an object.");
+            const auto ref_id = text_field(ref, "id", 40);
+            const auto image_id = text_field(ref, "image_id", 40);
+            if (!valid_id(ref_id, 'r') || !reference_ids.insert(ref_id).second)
+                invalid("Reference identifiers must be valid and unique.");
+            if (!image_id.empty()) {
+                if (!valid_id(image_id, 'r') || !image_ids.insert(image_id).second)
+                    invalid("Reference image identifiers must be valid and unique.");
+                normalized_images.push_back(image_id);
+                photographed_refs.insert(ref_id);
+                if (first_photo.empty()) first_photo = ref_id;
+            }
+            normalized_refs.push_back({{"id", ref_id}, {"image_id", image_id}});
+        }
+        if (person.contains("reference_images") && images != normalized_images)
+            invalid("Reference image metadata is inconsistent.");
+        auto primary = person.contains("primary_reference_id") ? text_field(person, "primary_reference_id", 40) : first_photo;
+        if (primary.empty()) primary = first_photo;
+        if (!primary.empty() && !photographed_refs.count(primary))
+            invalid("The primary reference must have a stored image.");
         output["people"].push_back({{"id", id}, {"name", name}, {"templates", templates},
-            {"reference_images", images}, {"created_at", created}});
+            {"reference_images", normalized_images}, {"references", normalized_refs}, {"primary_reference_id", primary},
+            {"group_ids", validated_group_ids(person.value("group_ids", Json::array()), group_ids)},
+            {"created_at", created_field(person)}});
     }
     return output;
+}
+void append_reference(Json& person, const std::vector<float>& embedding, const std::string& reference_id) {
+    person["templates"].push_back(embedding);
+    person["reference_images"].push_back(reference_id);
+    person["references"].push_back({{"id", reference_id}, {"image_id", reference_id}});
+    if (person.value("primary_reference_id", "").empty()) person["primary_reference_id"] = reference_id;
 }
 Json box_json(const facelab::NormalizedBox& b) {
     return {{"x", b.left}, {"y", b.top}, {"w", b.right - b.left}, {"h", b.bottom - b.top}};
@@ -346,11 +439,20 @@ Json channel_json(const EventChannelSnapshot& c) {
 class LabRuntime::Impl {
 public:
     struct Capture { Json metadata; std::vector<float> embedding; std::uint64_t bytes = 0; };
+    struct PendingCapture {
+        FaceSample sample;
+        Json quality;
+        std::int64_t created_ms = 0;
+        std::string person_id, name;
+        double similarity = 0;
+    };
     struct Track {
         std::string id, candidate, capture_id;
         facelab::NormalizedBox box{};
         Clock::time_point last_seen{}, last_capture{}, last_event{};
         unsigned streak = 0;
+        CaptureWindow capture_window;
+        std::optional<PendingCapture> best_capture;
     };
     struct Frame { std::uint64_t seq; std::string jpeg; };
     struct PersonVectors { std::string id, name; std::vector<std::vector<float>> templates; };
@@ -387,6 +489,7 @@ public:
         Json replacement = empty_gallery();
         if (fs::exists(root / "gallery.json")) replacement = validated_gallery(Json::parse(read_file(root / "gallery.json", 16 * MiB)));
         gallery = std::move(replacement);
+        ++gallery_revision;
         rebuild_vectors();
         tracks.clear();
         // Save assigned IDs for galleries imported from the v0.1 Python tool.
@@ -446,6 +549,7 @@ public:
         remove_file(root / "captures" / (id + ".jpg"));
         storage_bytes -= it->bytes;
         captures.erase(it);
+        capture_duplicates.forget(id);
         for (auto& track : tracks) if (track.capture_id == id) track.capture_id.clear();
         for (auto& face : faces) if (face.value("capture_id", "") == id) face["capture_id"] = "";
     }
@@ -470,9 +574,27 @@ public:
     Json public_people() const {
         Json output = Json::array();
         for (const auto& p : gallery.at("people")) {
+            Json references = Json::array();
+            for (const auto& ref : p.at("references")) {
+                const bool has_image = !ref.at("image_id").get<std::string>().empty();
+                references.push_back({{"id", ref.at("id")}, {"has_image", has_image},
+                    {"image_url", has_image ? "api.cgi?op=reference&id=" + ref.at("id").get<std::string>() : ""},
+                    {"primary", ref.at("id") == p.at("primary_reference_id")}});
+            }
             output.push_back({{"id", p.at("id")}, {"name", p.at("name")}, {"templates", p.at("templates").size()},
-                {"portrait_url", p.at("reference_images").empty() ? "" : "api.cgi?op=portrait&id=" + p.at("id").get<std::string>()},
-                {"created_at", p.at("created_at")}});
+                {"portrait_url", p.at("primary_reference_id").get<std::string>().empty() ? "" : "api.cgi?op=reference&id=" + p.at("primary_reference_id").get<std::string>()},
+                {"created_at", p.at("created_at")}, {"references", references},
+                {"primary_reference_id", p.at("primary_reference_id")}, {"group_ids", p.at("group_ids")}});
+        }
+        return output;
+    }
+    Json public_groups() const {
+        Json output = Json::array();
+        for (const auto& group : gallery.at("groups")) {
+            std::size_t members = 0;
+            for (const auto& person : gallery.at("people"))
+                if (std::find(person.at("group_ids").begin(), person.at("group_ids").end(), group.at("id")) != person.at("group_ids").end()) ++members;
+            output.push_back({{"id", group.at("id")}, {"name", group.at("name")}, {"member_count", members}});
         }
         return output;
     }
@@ -484,26 +606,40 @@ public:
         for (auto it = event_history.rbegin(); it != event_history.rend() && recent_events.size() < 100; ++it) recent_events.push_back(*it);
         const auto integrations = events.snapshot();
         const auto age = std::chrono::duration<double>(Clock::now() - last_frame_time).count();
-        return {{"ok", true}, {"version", "0.2.0"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"}}},
+        return {{"ok", true}, {"version", "0.2.4"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"},
+                {"cpu_threads_available", cpu_threads_available()}}},
             {"status", {{"running", running && frame_seq > 0 && age < 5}, {"gallery_people", gallery.at("people").size()},
                 {"fps", fps}, {"inference_ms", inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},
                 {"frame_age_seconds", frame_seq ? age : -1.0}, {"uptime_s", std::chrono::duration<double>(Clock::now() - started).count()},
                 {"storage_bytes", storage_bytes}, {"storage_limit_bytes", config.at("max_storage_mb").get<std::uint64_t>() * MiB},
-                {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error}}},
-            {"faces", age < 5 ? faces : Json::array()}, {"captures", history}, {"people", public_people()},
+                {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error},
+                {"capture_policy", {{"quality_rejected", capture_quality_rejected}, {"collecting", capture_collecting},
+                    {"duplicates_suppressed", capture_duplicates_suppressed}, {"saved", capture_saved}}},
+                {"performance", {{"requested_fps", performance.requested_fps}, {"cpu_threads", performance.cpu_threads},
+                    {"detector_width", performance.detector_width}, {"detector_ms", performance.detector_ms},
+                    {"recognition_ms", performance.recognition_ms}, {"preview_ms", performance.preview_ms},
+                    {"total_ms", performance.total_ms}, {"skipped_capture_frames", performance.skipped_capture_frames},
+                    {"dlpu_active", false}}}}},
+            {"faces", age < 5 ? faces : Json::array()}, {"captures", history}, {"people", public_people()}, {"groups", public_groups()},
             {"events", recent_events}, {"settings", public_settings(config)},
             {"integrations", {{"axis", channel_json(integrations.axis)}, {"webhook", channel_json(integrations.webhook)},
                 {"mqtt", {{"mode", "camera"}, {"status", integrations.mqtt_status}, {"topic_filter", integrations.mqtt_topic_filter},
                     {"setup_url", "/camera/index.html"}}}}}};
     }
     void save_gallery(Json replacement) {
+        replacement = validated_gallery(replacement);
         const auto serialized = replacement.dump();
         if (serialized.size() > 16 * MiB) invalid("The enrollment gallery exceeds its storage limit.");
+        std::vector<PersonVectors> replacement_vectors;
+        for (const auto& person : replacement.at("people"))
+            replacement_vectors.push_back({person.at("id"), person.at("name"), person.at("templates").get<std::vector<std::vector<float>>>()});
+        auto cleared_faces = Json::array();
         atomic_file(root / "gallery.json", serialized);
         gallery = std::move(replacement);
-        rebuild_vectors();
+        ++gallery_revision;
+        vectors = std::move(replacement_vectors);
         tracks.clear();
-        faces = Json::array();
+        faces = std::move(cleared_faces);
         prune_people_files();
     }
     void save_events_if_due(bool force = false) {
@@ -516,16 +652,23 @@ public:
     fs::path root;
     EventDispatcher& events;
     mutable std::mutex mutex;
+    std::mutex upload_mutex;
+    UploadProcessor upload_processor;
+    std::uint64_t gallery_revision = 0;
     Json config, gallery, faces = Json::array(), event_history = Json::array();
     std::vector<PersonVectors> vectors;
     std::deque<Capture> captures;
     std::vector<Track> tracks;
+    CaptureDuplicates capture_duplicates;
+    std::uint64_t capture_quality_rejected = 0, capture_collecting = 0;
+    std::uint64_t capture_duplicates_suppressed = 0, capture_saved = 0;
     std::deque<Frame> frames;
     Clock::time_point started = Clock::now(), last_frame_time = Clock::now(), last_event_save = Clock::now();
     std::uint64_t frame_seq = 0, storage_bytes = 0;
     std::string frame_at, error, storage_error;
     int width = 1280, height = 720;
     double fps = 0, inference_ms = 0;
+    PerformanceSample performance;
     bool running = true, events_dirty = false;
 };
 
@@ -541,6 +684,15 @@ Json LabRuntime::settings() const {
     return impl_->config;
 }
 EventConfig LabRuntime::event_config() const { return to_event_config(settings()); }
+void LabRuntime::set_upload_processor(UploadProcessor processor) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->upload_processor = std::move(processor);
+}
+void LabRuntime::record_performance(const PerformanceSample& performance) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->performance = performance;
+    impl_->inference_ms = performance.total_ms;
+}
 void LabRuntime::set_error(const std::string& error) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->error = error;
@@ -556,6 +708,7 @@ void LabRuntime::set_running(bool running) {
 void LabRuntime::reload_gallery() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     // Revoked or invalid data must never leave the old identity table active.
+    ++impl_->gallery_revision;
     impl_->gallery = empty_gallery();
     impl_->vectors.clear();
     impl_->tracks.clear();
@@ -574,6 +727,7 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
     std::vector<VisibleFace> visible;
     const auto now = Clock::now();
     const auto wall_now = now_ms();
+    const auto steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
     {
         std::lock_guard<std::mutex> lock(r.mutex);
         r.width = width; r.height = height;
@@ -588,6 +742,9 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
         while (r.frames.size() > 3) r.frames.pop_front();
         r.faces = Json::array();
         r.prune();
+        const CaptureQualityLimits capture_limits{
+            r.config.at("capture_min_detection_score"), r.config.at("capture_min_face_pixels"),
+            r.config.at("capture_min_eye_distance"), r.config.at("capture_min_sharpness")};
         std::set<std::string> matched;
         for (auto& sample : samples) {
             auto track = r.tracks.end();
@@ -598,6 +755,13 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                 if (iou > best_iou) { best_iou = iou; track = it; }
             }
             if (track == r.tracks.end()) {
+                // At most one bounded JPEG candidate per track; do not allow
+                // detector noise to grow the pending-image working set.
+                if (r.tracks.size() >= 128) {
+                    const auto oldest = std::min_element(r.tracks.begin(), r.tracks.end(),
+                        [](const auto& a, const auto& b) { return a.last_seen < b.last_seen; });
+                    r.tracks.erase(oldest);
+                }
                 Impl::Track created;
                 created.id = new_id('t');
                 created.last_capture = now - std::chrono::hours(24);
@@ -614,10 +778,12 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                 if (std::find(sample.quality_reasons.begin(), sample.quality_reasons.end(), text) == sample.quality_reasons.end())
                     sample.quality_reasons.push_back(text);
             };
-            if (!std::isfinite(sample.detection_score) || sample.detection_score < r.config.at("detection_threshold").get<double>()) reason("low_detection_score");
-            if (std::min(sample.face_width, sample.face_height) < r.config.at("min_face_pixels").get<int>()) reason("face_too_small");
-            if (sample.eye_distance < r.config.at("min_eye_distance").get<int>()) reason("eyes_too_close");
-            if (sample.blur < r.config.at("min_blur").get<int>()) reason("image_blurred");
+            if (!std::isfinite(sample.detection_score) || sample.detection_score > 1 ||
+                sample.detection_score < r.config.at("detection_threshold").get<double>()) reason("low_detection_score");
+            if (!std::isfinite(sample.face_width) || !std::isfinite(sample.face_height) ||
+                std::min(sample.face_width, sample.face_height) < r.config.at("min_face_pixels").get<int>()) reason("face_too_small");
+            if (!std::isfinite(sample.eye_distance) || sample.eye_distance < r.config.at("min_eye_distance").get<int>()) reason("eyes_too_close");
+            if (!std::isfinite(sample.blur) || sample.blur < r.config.at("min_blur").get<int>()) reason("image_blurred");
             const bool embedding_ok = valid_embedding(sample.embedding);
             if (!embedding_ok && sample.quality_reasons.empty()) reason("not_evaluated");
             const bool eligible = embedding_ok && sample.quality_reasons.empty();
@@ -637,45 +803,112 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                     for (const auto& person : r.vectors) if (person.name == result.name) { person_id = person.id; break; }
                 }
                 const auto candidate = result.known ? person_id : "unknown";
+                if (track->candidate != candidate) {
+                    track->capture_id.clear();
+                    track->capture_window.reset();
+                    track->best_capture.reset();
+                    track->last_capture = now - std::chrono::hours(24);
+                }
                 track->streak = track->candidate == candidate ? std::min(track->streak + 1, 1000000U) : 1;
                 track->candidate = candidate;
-            } else { track->streak = 0; track->candidate.clear(); }
+            } else {
+                track->streak = 0; track->candidate.clear(); track->capture_id.clear();
+                track->capture_window.reset(); track->best_capture.reset();
+            }
             const bool stable = eligible && track->streak >= r.config.at("confirm_frames").get<unsigned>();
             const auto state = !eligible ? "low_quality" : !stable ? "pending" : result.known ? "recognized" : "unknown";
             const auto display_name = stable && result.known ? result.name : "";
             Json quality{{"face_width", sample.face_width}, {"face_height", sample.face_height},
                 {"eye_distance", sample.eye_distance}, {"blur", sample.blur}, {"reasons", sample.quality_reasons}};
-            if (!sample.thumbnail.empty() && sample.thumbnail.size() <= MaxJpeg &&
-                now - track->last_capture >= std::chrono::seconds(r.config.at("capture_interval_seconds").get<int>())) {
-                track->last_capture = now;
-                const auto id = new_id('c');
-                Json metadata{{"id", id}, {"timestamp", iso_time(wall_now)}, {"created_ms", wall_now}, {"track_id", track->id},
-                    {"state", state}, {"name", display_name}, {"person_id", stable ? person_id : ""},
-                    {"detection_score", sample.detection_score}, {"similarity", result.score}, {"quality", quality},
-                    {"eligible", eligible}, {"thumbnail_url", "api.cgi?op=capture&id=" + id}};
-                auto stored = metadata;
-                stored["embedding"] = eligible ? sample.embedding : std::vector<float>{};
-                const auto serialized = stored.dump();
-                const auto bytes = serialized.size() + sample.thumbnail.size();
-                try {
-                    r.prune(bytes);
-                    r.ensure_space(bytes);
-                    atomic_file(r.root / "captures" / (id + ".jpg"), sample.thumbnail);
-                    atomic_file(r.root / "captures" / (id + ".json"), serialized);
-                    r.captures.push_back({std::move(metadata), eligible ? sample.embedding : std::vector<float>{}, bytes});
-                    r.storage_bytes += bytes;
-                    track->capture_id = id;
-                    r.storage_error.clear();
-                } catch (const std::exception&) {
-                    remove_file(r.root / "captures" / (id + ".jpg"));
-                    remove_file(r.root / "captures" / (id + ".json"));
-                    r.storage_error = "Capture saving paused: check free storage and the app data directory.";
-                    syslog(LOG_WARNING, "Cannot save bounded capture; inference continues");
+            const CaptureMeasurements measurements{sample.detection_score, sample.face_width,
+                sample.face_height, sample.eye_distance, sample.blur};
+            const bool capture_eligible = eligible && capture_quality_passes(measurements, capture_limits) &&
+                !sample.thumbnail.empty() && sample.thumbnail.size() <= MaxJpeg;
+            if (eligible && person_id.empty()) {
+                const auto consistent = [&](const std::vector<float>& reference) {
+                    if (reference.size() != sample.embedding.size()) return false;
+                    double cosine = 0;
+                    for (std::size_t k = 0; k < reference.size(); ++k)
+                        cosine += static_cast<double>(reference[k]) * sample.embedding[k];
+                    return std::isfinite(cosine) && cosine >= CaptureDuplicates::ConservativeSimilarity;
+                };
+                if (track->best_capture && !consistent(track->best_capture->sample.embedding)) {
+                    track->capture_window.reset(); track->best_capture.reset();
+                }
+                if (!track->capture_id.empty()) {
+                    const auto previous = std::find_if(r.captures.begin(), r.captures.end(),
+                        [&](const auto& c) { return c.metadata.at("id") == track->capture_id; });
+                    if (previous == r.captures.end() || !consistent(previous->embedding)) {
+                        track->capture_id.clear();
+                        track->last_capture = now - std::chrono::hours(24);
+                    }
+                }
+            }
+            if (!capture_eligible || !stable) {
+                track->capture_window.reset(); track->best_capture.reset();
+                if (!capture_eligible) ++r.capture_quality_rejected;
+                else ++r.capture_collecting;
+            } else if (now - track->last_capture >= std::chrono::seconds(r.config.at("capture_interval_seconds").get<int>())) {
+                const auto decision = track->capture_window.observe(capture_quality_rank(measurements), steady_ms,
+                    r.config.at("capture_confirm_frames").get<unsigned>());
+                if (decision.replace_best)
+                    track->best_capture = Impl::PendingCapture{sample, quality, wall_now, person_id,
+                        display_name, result.score};
+                if (!decision.ready) ++r.capture_collecting;
+                else if (track->best_capture) {
+                    // All metadata and the template come from the selected
+                    // candidate, rather than mixing it with the latest frame.
+                    auto selected = std::move(*track->best_capture);
+                    track->best_capture.reset(); track->capture_window.reset();
+                    track->last_capture = now;
+                    const auto duplicate = r.capture_duplicates.find(selected.person_id, selected.sample.embedding,
+                        steady_ms, r.config.at("capture_duplicate_seconds").get<int>());
+                    if (!duplicate.empty()) {
+                        track->capture_id = duplicate;
+                        ++r.capture_duplicates_suppressed;
+                    } else {
+                        const auto id = new_id('c');
+                        Json metadata{{"id", id}, {"timestamp", iso_time(selected.created_ms)},
+                            {"created_ms", selected.created_ms}, {"track_id", track->id},
+                            {"state", selected.person_id.empty() ? "unknown" : "recognized"},
+                            {"name", selected.name}, {"person_id", selected.person_id},
+                            {"detection_score", selected.sample.detection_score}, {"similarity", selected.similarity},
+                            {"quality", selected.quality}, {"eligible", true},
+                            {"thumbnail_url", "api.cgi?op=capture&id=" + id}};
+                        auto stored = metadata;
+                        stored["embedding"] = selected.sample.embedding;
+                        const auto serialized = stored.dump();
+                        const auto bytes = serialized.size() + selected.sample.thumbnail.size();
+                        try {
+                            r.prune(bytes);
+                            r.ensure_space(bytes);
+                            atomic_file(r.root / "captures" / (id + ".jpg"), selected.sample.thumbnail);
+                            atomic_file(r.root / "captures" / (id + ".json"), serialized);
+                            // Different tracks can finish their windows in a
+                            // different order from their best-frame timestamps.
+                            const auto position = std::upper_bound(r.captures.begin(), r.captures.end(), selected.created_ms,
+                                [](std::int64_t time, const auto& capture) {
+                                    return time < capture.metadata.at("created_ms").template get<std::int64_t>();
+                                });
+                            r.captures.insert(position, {std::move(metadata), selected.sample.embedding, bytes});
+                            r.capture_duplicates.remember(selected.person_id, id, std::move(selected.sample.embedding), steady_ms);
+                            r.storage_bytes += bytes;
+                            track->capture_id = id;
+                            ++r.capture_saved;
+                            r.storage_error.clear();
+                        } catch (const std::exception&) {
+                            remove_file(r.root / "captures" / (id + ".jpg"));
+                            remove_file(r.root / "captures" / (id + ".json"));
+                            r.storage_error = "Capture saving paused: check free storage and the app data directory.";
+                            syslog(LOG_WARNING, "Cannot save bounded capture; inference continues");
+                        }
+                    }
                 }
             }
             r.faces.push_back({{"track_id", track->id}, {"bbox", box_json(sample.box)}, {"detection_score", sample.detection_score},
                 {"similarity", result.score}, {"name", display_name}, {"person_id", stable ? person_id : ""},
-                {"state", state}, {"quality", quality}, {"capture_id", track->capture_id}, {"eligible", eligible}});
+                {"state", state}, {"quality", quality}, {"capture_id", eligible ? track->capture_id : ""},
+                {"eligible", eligible}, {"capture_eligible", capture_eligible}});
             visible.push_back({sample.box, state, display_name, result.score});
             if (stable && now - track->last_event >= std::chrono::seconds(r.config.at("event_cooldown_seconds").get<int>())) {
                 RecognitionEvent event;
@@ -691,7 +924,10 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                 track->last_event = now;
             }
         }
-        for (auto& track : r.tracks) if (!matched.count(track.id)) { track.streak = 0; track.candidate.clear(); }
+        for (auto& track : r.tracks) if (!matched.count(track.id)) {
+            track.streak = 0; track.candidate.clear(); track.capture_id.clear();
+            track.capture_window.reset(); track.best_capture.reset();
+        }
         r.tracks.erase(std::remove_if(r.tracks.begin(), r.tracks.end(), [&](const auto& t) {
             return now - t.last_seen > std::chrono::seconds(3);
         }), r.tracks.end());
@@ -732,11 +968,15 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                 }
                 throw RequestError(404, "capture_expired", "This capture has expired or was deleted.");
             }
-            if (request.op == "portrait") {
+            if (request.op == "portrait" || request.op == "reference") {
                 const auto id = id_query();
                 for (const auto& person : r.gallery.at("people")) {
-                    if (person.at("id") == id && !person.at("reference_images").empty())
-                        return {200, "image/jpeg", read_file(r.root / "people" / (person.at("reference_images").front().get<std::string>() + ".jpg"), MaxJpeg), {}};
+                    if (request.op == "portrait" && person.at("id") != id) continue;
+                    for (const auto& ref : person.at("references")) {
+                        const bool selected = ref.at("id") == (request.op == "reference" ? Json(id) : person.at("primary_reference_id"));
+                        if (selected && !ref.at("image_id").get<std::string>().empty())
+                            return {200, "image/jpeg", read_file(r.root / "people" / (ref.at("image_id").get<std::string>() + ".jpg"), MaxJpeg), {}};
+                    }
                 }
                 throw RequestError(404, "portrait_missing", "This person has no stored reference portrait.");
             }
@@ -792,7 +1032,8 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                 for (const auto& p : people) if (p.at("name") == name) invalid("That name already exists. Add references to the existing person.");
                 person_id = new_id('p');
                 people.push_back({{"id", person_id}, {"name", name}, {"templates", Json::array()},
-                    {"reference_images", Json::array()}, {"created_at", iso_time()}});
+                    {"reference_images", Json::array()}, {"references", Json::array()}, {"primary_reference_id", ""},
+                    {"group_ids", Json::array()}, {"created_at", iso_time()}});
                 person = people.end() - 1;
             }
             if (person->at("templates").size() + body.at("capture_ids").size() > 20) invalid("A person can have at most 20 reference templates.");
@@ -808,8 +1049,7 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                     throw RequestError(422, "capture_quality", "A selected face was too small, blurred, clipped, or not evaluated. Select a clear capture.");
                 const auto reference_id = new_id('r');
                 images.emplace_back(reference_id, read_file(r.root / "captures" / (id + ".jpg"), MaxJpeg));
-                (*person)["templates"].push_back(capture->embedding);
-                (*person)["reference_images"].push_back(reference_id);
+                append_reference(*person, capture->embedding, reference_id);
             }
             replacement = validated_gallery(replacement);
             std::uint64_t bytes = 0;
@@ -822,7 +1062,86 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                 for (const auto& image : images) remove_file(r.root / "people" / (image.first + ".jpg"));
                 throw;
             }
-            return json_response({{"ok", true}, {"person_id", person_id}, {"people", r.public_people()}});
+            return json_response({{"ok", true}, {"person_id", person_id}, {"people", r.public_people()}, {"groups", r.public_groups()}});
+        }
+        if (request.op == "person_upload") {
+            const auto person_id = text_field(body, "person_id", 40);
+            const auto existing = std::find_if(r.gallery.at("people").begin(), r.gallery.at("people").end(),
+                [&](const auto& p) { return p.at("id") == person_id; });
+            if (existing == r.gallery.at("people").end()) throw RequestError(404, "person_missing", "This person no longer exists.");
+            if (existing->at("templates").size() >= 20) invalid("A person can have at most 20 reference templates.");
+            if (!r.upload_processor) throw RequestError(503, "upload_unavailable", "Photo enrollment is unavailable while the recognition engine is starting. Try again shortly.");
+            auto jpeg = decode64(text_field(body, "image_base64", (MaxUploadJpeg + 2) / 3 * 4), MaxUploadJpeg);
+            const auto processor = r.upload_processor;
+            const auto options = r.config;
+            const auto revision = r.gallery_revision;
+            std::unique_lock<std::mutex> processing(r.upload_mutex, std::try_to_lock);
+            if (!processing.owns_lock()) throw RequestError(409, "upload_busy", "Another photo is being checked. Wait for it to finish before uploading again.");
+            lock.unlock();
+            FaceSample evaluated;
+            try { evaluated = processor(jpeg, options); }
+            catch (const std::invalid_argument&) {
+                throw RequestError(422, "invalid_photo", "The image could not be read as a supported face photo. Choose a JPEG or PNG photo with one clear face.");
+            }
+            // Discard the original full photograph before any persistence step.
+            jpeg.clear();
+            lock.lock();
+            if (revision != r.gallery_revision) throw RequestError(409, "gallery_changed", "The gallery changed while the photo was checked. Reopen this person and try again.");
+            if (options != r.config) throw RequestError(409, "settings_changed", "Recognition settings changed while the photo was checked. Try the upload again.");
+            const bool numeric = std::isfinite(evaluated.detection_score) && std::isfinite(evaluated.face_width) &&
+                std::isfinite(evaluated.face_height) && std::isfinite(evaluated.eye_distance) && std::isfinite(evaluated.blur);
+            const auto minimum_detection = std::max(options.at("detection_threshold").get<double>(), options.value("capture_min_detection_score", .90));
+            const auto minimum_face = std::max(options.at("min_face_pixels").get<int>(), options.value("capture_min_face_pixels", 100));
+            const auto minimum_eyes = std::max(options.at("min_eye_distance").get<int>(), options.value("capture_min_eye_distance", 32));
+            const auto minimum_sharpness = std::max(options.at("min_blur").get<int>(), options.value("capture_min_sharpness", 60));
+            if (!numeric || !evaluated.quality_reasons.empty() || !valid_embedding(evaluated.embedding) ||
+                evaluated.detection_score < minimum_detection || std::min(evaluated.face_width, evaluated.face_height) < minimum_face ||
+                evaluated.eye_distance < minimum_eyes || evaluated.blur < minimum_sharpness) {
+                std::string message = "The face is not clear enough for a reference. Use a sharp, front-facing photo with both eyes visible.";
+                const auto has_reason = [&](const char* reason) {
+                    return std::find(evaluated.quality_reasons.begin(), evaluated.quality_reasons.end(), reason) != evaluated.quality_reasons.end();
+                };
+                if (has_reason("no_face") || has_reason("no_face_detected"))
+                    message = "No clear face was detected. Choose a photo with one large, front-facing face.";
+                else if (has_reason("multiple_faces") || has_reason("multiple_faces_detected"))
+                    message = "More than one face was detected. Crop the photo to show only this person and upload it again.";
+                else if (has_reason("face_not_frontal") || has_reason("invalid_landmarks"))
+                    message = "Use a front-facing photo with both eyes, the nose and mouth clearly visible.";
+                else if (has_reason("face_clipped") || has_reason("landmarks_clipped") || has_reason("invalid_crop"))
+                    message = "The face is cut off. Choose a photo that includes the whole face with a little space around it.";
+                else if (has_reason("face_too_small") || has_reason("eyes_too_close") ||
+                    (numeric && (std::min(evaluated.face_width, evaluated.face_height) < minimum_face || evaluated.eye_distance < minimum_eyes)))
+                    message = "The face is too small in this photo. Choose a closer photo with more detail between the eyes.";
+                else if (has_reason("image_blurred") || (numeric && evaluated.blur < minimum_sharpness))
+                    message = "The face is blurred. Choose a sharper, well-lit photo without motion blur.";
+                else if (has_reason("low_detection_score") || (numeric && evaluated.detection_score < minimum_detection))
+                    message = "The face detection is not confident enough. Choose a clear, front-facing photo with an unobstructed face.";
+                return json_response({{"ok", false}, {"error", "photo_quality"}, {"message", message},
+                    {"quality_reasons", evaluated.quality_reasons}}, 422);
+            }
+            if (evaluated.thumbnail.size() < 4 || evaluated.thumbnail.size() > MaxJpeg ||
+                static_cast<unsigned char>(evaluated.thumbnail[0]) != 0xff || static_cast<unsigned char>(evaluated.thumbnail[1]) != 0xd8 ||
+                static_cast<unsigned char>(evaluated.thumbnail[evaluated.thumbnail.size() - 2]) != 0xff ||
+                static_cast<unsigned char>(evaluated.thumbnail.back()) != 0xd9)
+                throw RequestError(422, "invalid_photo", "The reference portrait could not be created. Choose another clear photo.");
+            Json replacement = r.gallery;
+            auto& people = replacement["people"];
+            auto person = std::find_if(people.begin(), people.end(), [&](const auto& p) { return p.at("id") == person_id; });
+            if (person == people.end()) throw RequestError(404, "person_missing", "This person no longer exists.");
+            const auto reference_id = new_id('r');
+            append_reference(*person, evaluated.embedding, reference_id);
+            (*person)["primary_reference_id"] = reference_id;
+            replacement = validated_gallery(replacement);
+            r.ensure_space(evaluated.thumbnail.size() + replacement.dump().size());
+            try {
+                atomic_file(r.root / "people" / (reference_id + ".jpg"), evaluated.thumbnail);
+                r.save_gallery(std::move(replacement));
+            } catch (...) {
+                remove_file(r.root / "people" / (reference_id + ".jpg"));
+                throw;
+            }
+            return json_response({{"ok", true}, {"person_id", person_id}, {"reference_id", reference_id},
+                {"people", r.public_people()}, {"groups", r.public_groups()}});
         }
         if (request.op == "person_update" || request.op == "person_delete") {
             const auto id = text_field(body, "id", 40);
@@ -831,12 +1150,81 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
             auto person = std::find_if(people.begin(), people.end(), [&](const auto& p) { return p.at("id") == id; });
             if (person == people.end()) throw RequestError(404, "person_missing", "This person no longer exists.");
             if (request.op == "person_update") {
-                const auto name = name_field(body);
-                for (const auto& p : people) if (p.at("id") != id && p.at("name") == name) invalid("That name is already registered.");
-                (*person)["name"] = name;
+                if (!body.contains("name") && !body.contains("group_ids")) invalid("Provide a name or group membership to update.");
+                if (body.contains("name")) {
+                    const auto name = name_field(body);
+                    for (const auto& p : people) if (p.at("id") != id && p.at("name") == name) invalid("That name is already registered.");
+                    (*person)["name"] = name;
+                }
+                if (body.contains("group_ids")) {
+                    std::set<std::string> allowed;
+                    for (const auto& group : replacement.at("groups")) allowed.insert(group.at("id").get<std::string>());
+                    (*person)["group_ids"] = validated_group_ids(body.at("group_ids"), allowed);
+                }
             } else people.erase(person);
             r.save_gallery(std::move(replacement));
-            return json_response({{"ok", true}, {"people", r.public_people()}});
+            return json_response({{"ok", true}, {"people", r.public_people()}, {"groups", r.public_groups()}});
+        }
+        if (request.op == "person_reference_primary" || request.op == "person_reference_delete") {
+            const auto person_id = text_field(body, "person_id", 40);
+            const auto reference_id = text_field(body, "reference_id", 40);
+            Json replacement = r.gallery;
+            auto& people = replacement["people"];
+            auto person = std::find_if(people.begin(), people.end(), [&](const auto& p) { return p.at("id") == person_id; });
+            if (person == people.end()) throw RequestError(404, "person_missing", "This person no longer exists.");
+            auto& refs = (*person)["references"];
+            const auto ref = std::find_if(refs.begin(), refs.end(), [&](const auto& item) { return item.at("id") == reference_id; });
+            if (ref == refs.end()) throw RequestError(404, "reference_missing", "This reference no longer exists.");
+            if (request.op == "person_reference_primary") {
+                if (ref->at("image_id").get<std::string>().empty()) invalid("This legacy reference has no photo. Upload a new photo first.");
+                (*person)["primary_reference_id"] = reference_id;
+            } else {
+                if (refs.size() == 1) throw RequestError(422, "last_reference", "Keep at least one reference for this person. Delete the person to remove their final reference.");
+                const auto index = static_cast<std::size_t>(std::distance(refs.begin(), ref));
+                refs.erase(ref);
+                (*person)["templates"].erase((*person)["templates"].begin() + static_cast<Json::difference_type>(index));
+                Json images = Json::array();
+                std::string first_photo;
+                for (const auto& remaining : refs) {
+                    if (remaining.at("image_id").get<std::string>().empty()) continue;
+                    images.push_back(remaining.at("image_id"));
+                    if (first_photo.empty()) first_photo = remaining.at("id").get<std::string>();
+                }
+                (*person)["reference_images"] = std::move(images);
+                if (person->at("primary_reference_id") == reference_id) (*person)["primary_reference_id"] = first_photo;
+            }
+            r.save_gallery(std::move(replacement));
+            return json_response({{"ok", true}, {"people", r.public_people()}, {"groups", r.public_groups()}});
+        }
+        if (request.op == "group_save" || request.op == "group_delete") {
+            Json replacement = r.gallery;
+            auto& groups = replacement["groups"];
+            std::string id;
+            if (body.contains("id")) id = text_field(body, "id", 40);
+            auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& item) { return item.at("id") == id; });
+            if (request.op == "group_delete") {
+                if (group == groups.end()) throw RequestError(404, "group_missing", "This group no longer exists.");
+                groups.erase(group);
+                for (auto& person : replacement["people"]) {
+                    auto& memberships = person["group_ids"];
+                    memberships.erase(std::remove(memberships.begin(), memberships.end(), Json(id)), memberships.end());
+                }
+            } else {
+                const auto name = name_field(body, false);
+                for (const auto& item : groups)
+                    if (item.at("id") != id && ascii_lower(item.at("name").get<std::string>()) == ascii_lower(name))
+                        invalid("A group with that name already exists.");
+                if (id.empty()) {
+                    if (groups.size() >= MaxGroups) invalid("The gallery supports at most 50 groups.");
+                    id = new_id('g');
+                    groups.push_back({{"id", id}, {"name", name}, {"created_at", iso_time()}});
+                } else {
+                    if (group == groups.end()) throw RequestError(404, "group_missing", "This group no longer exists.");
+                    (*group)["name"] = name;
+                }
+            }
+            r.save_gallery(std::move(replacement));
+            return json_response({{"ok", true}, {"group_id", id}, {"people", r.public_people()}, {"groups", r.public_groups()}});
         }
         if (request.op == "capture_delete") {
             const auto id = text_field(body, "id", 40);
@@ -886,16 +1274,27 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
             std::vector<std::pair<std::string, std::string>> decoded;
             std::uint64_t bytes = 0;
             std::set<std::string> used;
-            // Always assign fresh reference IDs so an interrupted import can
-            // never overwrite portraits belonging to the active gallery.
+            // Assign new identifiers before writing any JPEG. Primary choices
+            // follow the reference, while previous files remain valid until
+            // the replacement gallery is durably committed.
             for (auto& person : replacement["people"]) {
-                for (auto& ref : person["reference_images"]) {
-                    const auto old_id = ref.get<std::string>();
-                    if (!images.contains(old_id) || !images.at(old_id).is_string()) invalid("The backup is missing an enrolled reference image.");
-                    auto image = decode64(images.at(old_id).get<std::string>());
-                    const auto id = new_id('r');
-                    ref = id; used.insert(old_id); bytes += image.size();
-                    decoded.emplace_back(id, std::move(image));
+                const auto old_primary = person.at("primary_reference_id").get<std::string>();
+                person["primary_reference_id"] = "";
+                person["reference_images"] = Json::array();
+                for (auto& ref : person["references"]) {
+                    const auto old_ref = ref.at("id").get<std::string>();
+                    const auto old_image = ref.at("image_id").get<std::string>();
+                    const auto new_ref = new_id('r');
+                    ref["id"] = new_ref;
+                    if (!old_image.empty()) {
+                        if (!images.contains(old_image) || !images.at(old_image).is_string()) invalid("The backup is missing an enrolled reference image.");
+                        auto image = decode64(images.at(old_image).get<std::string>());
+                        ref["image_id"] = new_ref;
+                        person["reference_images"].push_back(new_ref);
+                        used.insert(old_image); bytes += image.size();
+                        decoded.emplace_back(new_ref, std::move(image));
+                    }
+                    if (old_ref == old_primary) person["primary_reference_id"] = new_ref;
                 }
             }
             if (used.size() != images.size()) invalid("The backup contains unreferenced images.");
@@ -907,7 +1306,7 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                 for (const auto& image : decoded) remove_file(r.root / "people" / (image.first + ".jpg"));
                 throw;
             }
-            return json_response({{"ok", true}, {"people", r.public_people()}});
+            return json_response({{"ok", true}, {"people", r.public_people()}, {"groups", r.public_groups()}});
         }
         throw RequestError(404, "unknown_operation", "Unknown operation.");
     } catch (const RequestError& e) {

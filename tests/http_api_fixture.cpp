@@ -9,9 +9,13 @@
 #include <string>
 
 int main() {
-    face_lab::HttpApi server([](const face_lab::HttpRequest& request) {
+    // The counter is only accessed by the HTTP worker. Transport tests read it
+    // through GET to prove rejected requests never reach the mutation handler.
+    unsigned int mutation_count = 0;
+    face_lab::HttpApi server([&](const face_lab::HttpRequest& request) {
         face_lab::HttpResponse response;
-        response.body = "{\"ok\":true}";
+        response.body = "{\"ok\":true,\"mutation_count\":" +
+                        std::to_string(mutation_count) + "}";
         const auto id = request.query.find("id");
         if (id != request.query.end() && id->second == "throw")
             throw std::runtime_error("sensitive fixture exception must not be exposed");
@@ -25,8 +29,10 @@ int main() {
         }
         if (request.op == "gallery_export")
             response.headers.emplace("Content-Disposition", "attachment; filename=gallery.json");
-        if (request.method == "POST")
+        if (request.method == "POST") {
+            ++mutation_count;
             response.body = "{\"size\":" + std::to_string(request.body.size()) + "}";
+        }
         return response;
     });
     std::string error;
@@ -36,7 +42,14 @@ int main() {
     }
     std::cout << "READY\n" << std::flush;
     std::string command;
-    std::getline(std::cin, command);
+    while (std::getline(std::cin, command) && command == "restart") {
+        server.stop();
+        if (!server.start(error)) {
+            std::cerr << error << '\n';
+            return 3;
+        }
+        std::cout << "RESTARTED\n" << std::flush;
+    }
     const auto start = std::chrono::steady_clock::now();
     server.stop();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

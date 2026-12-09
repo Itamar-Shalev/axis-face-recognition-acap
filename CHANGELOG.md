@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.2.4 — clear captures, editable profiles and people groups
+
+- Stop persisting low-quality detections. Require separate capture confidence,
+  face size, eye distance and sharpness gates; select a best frame after several
+  consecutive qualified observations. Reduce repeats across brief track changes
+  using a bounded identity/embedding cache and a configurable duplicate window.
+- Add five-landmark consistency and severe-pose checks. Do not JPEG-encode
+  rejected crops. Preserve live quality diagnostics and existing history.
+- Add photo upload inside Manage person. Validate a bounded JPEG before decoding,
+  require exactly one usable face, extract a real SFace reference, and save its
+  portrait. Serialize upload inference against live analysis; native video is
+  independent. Uploads use the existing authenticated write-session transport.
+- Add primary-photo selection, individual reference removal, persistent named
+  groups, multiple group memberships and a group filter. Migrate legacy
+  photo-less references without losing their embeddings.
+- Extend private gallery backups and the Python enrollment tool to preserve
+  reference metadata, primary portraits and groups. Reference images remain
+  separate from capture FIFO. Add regression coverage for persistence, validation,
+  quality filtering, duplicate suppression, UI operations and HTTP body limits.
+
+## 0.2.3 — camera-compatible write sessions
+
+- Fix enrollment and settings writes when the camera's FastCGI handoff omits
+  Fetch Metadata or rewrites the external HTTPS scheme/authority. The 0.2.2
+  metadata-only fix did not resolve the user's on-camera save failure.
+- Obtain an authenticated, non-cacheable JSON write-session token before every
+  mutation. Require a fresh runtime capability, JSON and the existing custom
+  marker; keep explicit cross-site rejection and deny CORS/preflight requests.
+- Rotate the OS-random token on API restart. Keep it out of URLs, logs, exports
+  and persistent storage; never automatically replay an interrupted write.
+- Add policy, real FastCGI transport and frontend handshake regressions.
+  Upgrade the existing app and reload the GUI with Ctrl+F5. Physical-camera
+  enrollment/settings acceptance remains a separate validation step.
+
+## 0.2.2 — camera writes, native video and CPU performance
+
+- Accept valid same-origin HTTPS mutations when internal FastCGI scheme metadata
+  is absent or describes an internal HTTP hop. Keep browser Fetch Metadata,
+  normalized Origin/Host authority checks, JSON/custom-header requirements and
+  rejection of foreign origins. Add fixed rejection diagnostics and regression
+  coverage for enrollment and settings through the real adapter.
+- Separate native H.264 video from inference. Request 25 FPS at 720p by default,
+  add 1080p and bounded MJPEG fallback, and retain the exact analyzed-frame mode.
+  Report observed playback and analysis separately; do not draw stale browser
+  boxes over independent native frames.
+- Add persisted analysis FPS, CPU-thread budget, detector-size and per-frame
+  identity-work settings. Defaults request 15 FPS with up to four OpenCV threads;
+  actual throughput is measured, not promised.
+- Keep one latest captured frame instead of accumulating a slow inference queue;
+  preserve full-source landmark alignment and report stage timing and skips.
+- Explain why low-quality captures cannot be enrolled. Preserve identity quality
+  rules, gallery formats, registered portraits and FIFO settings during upgrade.
+- Add separate ARTPEC-9 model-conversion experiments and a Larod diagnostic probe.
+  The shipped recognition pipeline remains CPU-based; no DLPU acceleration or
+  new biometric accuracy result is claimed by this release.
+
+## 0.2.1 — FastCGI startup compatibility
+
+- Fix the startup guard that rejected the AXIS-provided FastCGI endpoint before
+  opening the listener, causing repeated process restarts and HTTP 503 in the GUI.
+- Permit replacement of a stale socket regardless of its previous owner, an
+  empty runtime placeholder, or a symlink; preserve a symlink's target.
+- Verify the newly created socket and remove only that same filesystem entry
+  during cleanup. Preserve nonempty data files, directories and special files.
+- Add startup metadata and an explicit `FastCGI API ready` log message.
+- Add real transport regression cases for preexisting endpoints, forced
+  termination/restart and cleanup after a replacement endpoint is created.
+- Update over the existing installation to retain application data. The
+  runtime storage and gallery formats are unchanged.
+
 ## 0.2.0 — GUI and on-camera enrollment
 
 - Add an administrator-only Open page with live frame/box synchronization, capture

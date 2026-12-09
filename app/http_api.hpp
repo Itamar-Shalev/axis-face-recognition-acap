@@ -28,6 +28,8 @@ struct HttpResponse {
 // /local/face_recognition/api.cgi endpoint with the manifest's admin access rule.
 // The handler runs on a dedicated worker thread and must not block on inference
 // or outbound integrations. It must synchronize its own application state.
+// GET op=session is handled by the adapter: its non-cacheable JSON capability
+// is required as X-FaceLab-CSRF on every POST and rotates on each start().
 class HttpApi {
 public:
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
