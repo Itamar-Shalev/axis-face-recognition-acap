@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.3 — camera-compatible write sessions
+
+- Fix enrollment and settings writes when the camera's FastCGI handoff omits
+  Fetch Metadata or rewrites the external HTTPS scheme/authority. The 0.2.2
+  metadata-only fix did not resolve the user's on-camera save failure.
+- Obtain an authenticated, non-cacheable JSON write-session token before every
+  mutation. Require a fresh runtime capability, JSON and the existing custom
+  marker; keep explicit cross-site rejection and deny CORS/preflight requests.
+- Rotate the OS-random token on API restart. Keep it out of URLs, logs, exports
+  and persistent storage; never automatically replay an interrupted write.
+- Add policy, real FastCGI transport and frontend handshake regressions.
+  Upgrade the existing app and reload the GUI with Ctrl+F5. Physical-camera
+  enrollment/settings acceptance remains a separate validation step.
+
 ## 0.2.2 — camera writes, native video and CPU performance
 
 - Accept valid same-origin HTTPS mutations when internal FastCGI scheme metadata
