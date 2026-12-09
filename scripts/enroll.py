@@ -14,6 +14,7 @@ import glob
 import json
 import math
 import os
+import secrets
 from pathlib import Path
 import sys
 import tempfile
@@ -34,17 +35,22 @@ MAX_DETECTION_EDGE = 640
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 
-def validate_name(value: Any) -> str:
+def validate_name(value: Any, reserve_unknown: bool = True) -> str:
     """Return a safe display name without silently renaming an enrolled person."""
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("A name must be nonempty text without surrounding whitespace")
-    if len(value.encode("utf-8")) > 96 or value.casefold() == "unknown":
+    if len(value.encode("utf-8")) > 96 or (reserve_unknown and value.casefold() == "unknown"):
         raise ValueError("Name is too long (96 UTF-8 bytes max) or reserved (Unknown)")
     if any(unicodedata.category(char)[0] == "C" or char in "\u2028\u2029" for char in value):
         raise ValueError("Names cannot contain control or formatting characters")
     if unicodedata.normalize("NFC", value) != value:
         raise ValueError("Name must use NFC Unicode normalization")
     return value
+
+
+def valid_identifier(value: Any, prefix: str) -> bool:
+    return (isinstance(value, str) and len(value) == 33 and value[0] == prefix
+            and all(char in "0123456789abcdef" for char in value[1:]))
 
 
 def validate_gallery(data: Any) -> dict[str, Any]:
@@ -61,7 +67,24 @@ def validate_gallery(data: Any) -> dict[str, Any]:
     people = data.get("people")
     if not isinstance(people, list) or len(people) > MAX_PEOPLE:
         raise ValueError("Gallery must contain a people list of at most 100 people")
+    groups = data.get("groups", [])
+    if not isinstance(groups, list) or len(groups) > 50:
+        raise ValueError("Gallery may contain at most 50 groups")
+    group_ids: set[str] = set()
+    group_names: set[str] = set()
+    for group in groups:
+        if not isinstance(group, dict) or not valid_identifier(group.get("id"), "g"):
+            raise ValueError("Group identifiers are invalid")
+        name = validate_name(group.get("name"), reserve_unknown=False)
+        folded = name.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+        if group["id"] in group_ids or folded in group_names:
+            raise ValueError("Group names and identifiers must be unique")
+        group_ids.add(group["id"])
+        group_names.add(folded)
     names: set[str] = set()
+    person_ids: set[str] = set()
+    reference_ids: set[str] = set()
+    image_ids: set[str] = set()
     total_templates = 0
     for person in people:
         if not isinstance(person, dict):
@@ -70,6 +93,10 @@ def validate_gallery(data: Any) -> dict[str, Any]:
         if name in names:
             raise ValueError("Gallery contains duplicate names")
         names.add(name)
+        if "id" in person:
+            if not valid_identifier(person["id"], "p") or person["id"] in person_ids:
+                raise ValueError("Person identifiers must be valid and unique")
+            person_ids.add(person["id"])
         templates = person.get("templates")
         if not isinstance(templates, list) or not 1 <= len(templates) <= MAX_TEMPLATES_PER_PERSON:
             raise ValueError("Each person needs between 1 and 20 templates")
@@ -85,7 +112,62 @@ def validate_gallery(data: Any) -> dict[str, Any]:
             norm = math.sqrt(math.fsum(value * value for value in vector))
             if abs(norm - 1.0) > 0.001:
                 raise ValueError("All embeddings must have unit L2 norm")
+        memberships = person.get("group_ids", [])
+        if (not isinstance(memberships, list) or len(memberships) > 50
+                or any(not valid_identifier(group, "g") or group not in group_ids for group in memberships)
+                or len(memberships) != len(set(memberships))):
+            raise ValueError("Person group memberships must name existing unique groups")
+        images = person.get("reference_images", [])
+        if (not isinstance(images, list) or len(images) > len(templates)
+                or any(not valid_identifier(image, "r") or image in image_ids for image in images)
+                or len(set(images)) != len(images)):
+            raise ValueError("Reference image identifiers must be valid and unique")
+        image_ids.update(images)
+        refs = person.get("references")
+        if "references" in person:
+            if not isinstance(refs, list) or len(refs) != len(templates):
+                raise ValueError("Reference metadata must match the template list")
+            mapped_images = []
+            photographed_refs = set()
+            for ref in refs:
+                if (not isinstance(ref, dict) or not valid_identifier(ref.get("id"), "r")
+                        or ref["id"] in reference_ids or not isinstance(ref.get("image_id"), str)):
+                    raise ValueError("Reference metadata is invalid")
+                reference_ids.add(ref["id"])
+                if ref["image_id"]:
+                    if not valid_identifier(ref["image_id"], "r"):
+                        raise ValueError("Reference image metadata is invalid")
+                    mapped_images.append(ref["image_id"])
+                    photographed_refs.add(ref["id"])
+            if images != mapped_images:
+                raise ValueError("Reference image metadata is inconsistent")
+            primary = person.get("primary_reference_id", "")
+            if not isinstance(primary, str) or (primary and primary not in photographed_refs):
+                raise ValueError("Primary reference must have an image")
     return data
+
+
+def update_person_templates(person: dict[str, Any], templates: list[list[float]], replace: bool) -> None:
+    """Keep native profile metadata aligned when adding imageless CLI references."""
+    combined = templates if replace else person["templates"] + templates
+    if len(combined) > MAX_TEMPLATES_PER_PERSON:
+        raise ValueError("This person would exceed 20 templates; use --replace to replace "
+                         "their references with this selection")
+    modern = any(field in person for field in ("references", "reference_images", "primary_reference_id", "id", "group_ids"))
+    if modern:
+        previous = person.get("references")
+        if previous is None:
+            images = person.get("reference_images", [])
+            offset = len(person["templates"]) - len(images)
+            previous = [{"id": "r" + secrets.token_hex(16), "image_id": ""} for _ in range(offset)]
+            previous.extend({"id": image, "image_id": image} for image in images)
+        added = [{"id": "r" + secrets.token_hex(16), "image_id": ""} for _ in templates]
+        refs = added if replace else previous + added
+        person["references"] = refs
+        person["reference_images"] = [ref["image_id"] for ref in refs if ref["image_id"]]
+        first_photo = next((ref["id"] for ref in refs if ref["image_id"]), "")
+        person["primary_reference_id"] = "" if replace else person.get("primary_reference_id", first_photo)
+    person["templates"] = combined
 
 
 def load_gallery(path: Path) -> dict[str, Any] | None:
@@ -253,11 +335,7 @@ def enroll(args: argparse.Namespace) -> tuple[Path, int, int]:
         raise ValueError("Existing gallery uses a different embedding dimension")
     existing = next((person for person in gallery["people"] if person["name"] == name), None)
     if existing is not None:
-        combined = templates if args.replace else existing["templates"] + templates
-        if len(combined) > MAX_TEMPLATES_PER_PERSON:
-            raise ValueError("This person would exceed 20 templates; use --replace to replace "
-                             "their references with this selection")
-        existing["templates"] = combined
+        update_person_templates(existing, templates, args.replace)
     else:
         gallery["people"].append({"name": name, "templates": templates})
     save_gallery(gallery_path, gallery)
