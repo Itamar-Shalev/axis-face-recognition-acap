@@ -213,7 +213,8 @@ std::string decode64(const std::string& input) {
     return output;
 }
 Json defaults() {
-    return {{"detection_threshold", .8}, {"match_threshold", .5}, {"match_margin", .05},
+    return {{"analysis_fps", 15}, {"cpu_threads", 4}, {"detector_width", 640}, {"max_identity_faces", 5},
+        {"detection_threshold", .8}, {"match_threshold", .5}, {"match_margin", .05},
         {"min_face_pixels", 80}, {"min_eye_distance", 24}, {"min_blur", 35},
         {"confirm_frames", 2}, {"event_cooldown_seconds", 10}, {"capture_interval_seconds", 5},
         {"retention_days", 90}, {"max_captures", 2000}, {"max_storage_mb", 128},
@@ -223,6 +224,8 @@ Json defaults() {
 Json validated_settings(Json previous, const Json& patch) {
     if (!patch.is_object()) invalid("Settings must be an object.");
     const std::map<std::string, std::pair<double, double>> bounds{
+        {"analysis_fps", {1, 15}}, {"cpu_threads", {1, 4}}, {"detector_width", {320, 640}},
+        {"max_identity_faces", {1, 20}},
         {"detection_threshold", {.5, .99}}, {"match_threshold", {.1, .99}}, {"match_margin", {0, .5}},
         {"min_face_pixels", {40, 400}}, {"min_eye_distance", {8, 160}}, {"min_blur", {0, 1000}},
         {"confirm_frames", {1, 10}}, {"event_cooldown_seconds", {1, 3600}},
@@ -237,6 +240,8 @@ Json validated_settings(Json previous, const Json& patch) {
             if (!std::isfinite(value) || value < found->second.first || value > found->second.second ||
                 (!fractional && std::floor(value) != value))
                 invalid(it.key() + " is outside the supported range.");
+            if (it.key() == "detector_width" && value != 320 && value != 480 && value != 640)
+                invalid("detector_width must be 320, 480 or 640.");
             previous[it.key()] = fractional ? Json(value) : Json(static_cast<int>(value));
         } else if (it.key() == "webhook_enabled" || it.key() == "axis_events_enabled") {
             if (!it.value().is_boolean()) invalid(it.key() + " must be true or false.");
@@ -484,12 +489,18 @@ public:
         for (auto it = event_history.rbegin(); it != event_history.rend() && recent_events.size() < 100; ++it) recent_events.push_back(*it);
         const auto integrations = events.snapshot();
         const auto age = std::chrono::duration<double>(Clock::now() - last_frame_time).count();
-        return {{"ok", true}, {"version", "0.2.1"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"}}},
+        return {{"ok", true}, {"version", "0.2.2"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"},
+                {"cpu_threads_available", cpu_threads_available()}}},
             {"status", {{"running", running && frame_seq > 0 && age < 5}, {"gallery_people", gallery.at("people").size()},
                 {"fps", fps}, {"inference_ms", inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},
                 {"frame_age_seconds", frame_seq ? age : -1.0}, {"uptime_s", std::chrono::duration<double>(Clock::now() - started).count()},
                 {"storage_bytes", storage_bytes}, {"storage_limit_bytes", config.at("max_storage_mb").get<std::uint64_t>() * MiB},
-                {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error}}},
+                {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error},
+                {"performance", {{"requested_fps", performance.requested_fps}, {"cpu_threads", performance.cpu_threads},
+                    {"detector_width", performance.detector_width}, {"detector_ms", performance.detector_ms},
+                    {"recognition_ms", performance.recognition_ms}, {"preview_ms", performance.preview_ms},
+                    {"total_ms", performance.total_ms}, {"skipped_capture_frames", performance.skipped_capture_frames},
+                    {"dlpu_active", false}}}}},
             {"faces", age < 5 ? faces : Json::array()}, {"captures", history}, {"people", public_people()},
             {"events", recent_events}, {"settings", public_settings(config)},
             {"integrations", {{"axis", channel_json(integrations.axis)}, {"webhook", channel_json(integrations.webhook)},
@@ -526,6 +537,7 @@ public:
     std::string frame_at, error, storage_error;
     int width = 1280, height = 720;
     double fps = 0, inference_ms = 0;
+    PerformanceSample performance;
     bool running = true, events_dirty = false;
 };
 
@@ -541,6 +553,11 @@ Json LabRuntime::settings() const {
     return impl_->config;
 }
 EventConfig LabRuntime::event_config() const { return to_event_config(settings()); }
+void LabRuntime::record_performance(const PerformanceSample& performance) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->performance = performance;
+    impl_->inference_ms = performance.total_ms;
+}
 void LabRuntime::set_error(const std::string& error) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->error = error;

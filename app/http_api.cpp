@@ -198,32 +198,52 @@ bool parse_authority(const std::string& raw, unsigned int default_port,
     return true;
 }
 
-bool same_origin(FCGX_Request& request, const std::string& origin) {
+// Return a fixed diagnostic code, never request data. Fetch Metadata describes
+// the browser-visible origin even when a web-server/FastCGI hop omits HTTPS or
+// reports its internal scheme/port. Sec-Fetch-Site is browser-controlled: page
+// JavaScript cannot turn a cross-origin request into "same-origin".
+const char* origin_rejection_reason(FCGX_Request& request, const std::string& origin,
+                                    bool browser_same_origin) {
     const auto separator = origin.find("://");
-    if (separator == std::string::npos) return false;
+    if (separator == std::string::npos) return "invalid_origin";
     const std::string origin_scheme = lower_ascii(origin.substr(0, separator));
-    if (origin_scheme != "http" && origin_scheme != "https") return false;
+    if (origin_scheme != "http" && origin_scheme != "https") return "invalid_origin";
     Authority origin_authority;
     if (!parse_authority(origin.substr(separator + 3), origin_scheme == "https" ? 443 : 80,
-                         origin_authority)) return false;
+                         origin_authority)) return "invalid_origin";
 
-    std::string https, scheme, server_port, host;
+    std::string host;
+    if (!bounded_param(request, "HTTP_HOST", 512, host) ||
+        (host.empty() && !bounded_param(request, "SERVER_NAME", 512, host)))
+        return "invalid_request_host";
+    if (host.empty()) return "missing_request_host";
+    Authority request_authority;
+    if (!parse_authority(host, origin_scheme == "https" ? 443 : 80, request_authority))
+        return "invalid_request_host";
+    if (origin_authority.host != request_authority.host ||
+        origin_authority.port != request_authority.port) return "authority_mismatch";
+
+    // A same-origin browser signal includes scheme, host and port. Continue to
+    // check the Origin syntax and Host authority above, but do not contradict
+    // that signal using the scheme of an internal FastCGI connection. Without
+    // Fetch Metadata (older browsers/API clients), require the strict scheme
+    // comparison below. Forwarded/X-Forwarded-* headers are never trusted.
+    if (browser_same_origin) return nullptr;
+
+    std::string https, scheme, server_port;
     if (!bounded_param(request, "HTTPS", 16, https) ||
         !bounded_param(request, "REQUEST_SCHEME", 16, scheme) ||
-        !bounded_param(request, "SERVER_PORT", 6, server_port) ||
-        !bounded_param(request, "HTTP_HOST", 512, host)) return false;
-    if (host.empty() && !bounded_param(request, "SERVER_NAME", 512, host)) return false;
+        !bounded_param(request, "SERVER_PORT", 6, server_port))
+        return "invalid_request_scheme";
     https = lower_ascii(https);
     scheme = lower_ascii(scheme);
     if (https == "on" || https == "1") scheme = "https";
-    else if (scheme != "http" && scheme != "https")
-        scheme = server_port == "443" ? "https" : "http";
-    if (scheme != origin_scheme) return false;
-
-    Authority request_authority;
-    return parse_authority(host, scheme == "https" ? 443 : 80, request_authority) &&
-           origin_authority.host == request_authority.host &&
-           origin_authority.port == request_authority.port;
+    else if (scheme != "http" && scheme != "https") {
+        if (https == "off" || https == "0" || server_port == "80") scheme = "http";
+        else if (server_port == "443") scheme = "https";
+        else return "missing_request_scheme";
+    }
+    return scheme == origin_scheme ? nullptr : "scheme_mismatch";
 }
 
 bool json_content_type(const std::string& value) {
@@ -253,10 +273,21 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
     if (!bounded_param(request, "HTTP_ORIGIN", 1024, origin) ||
         !bounded_param(request, "HTTP_SEC_FETCH_SITE", 32, fetch_site))
         return failure(403, "Invalid request origin");
-    if (!origin.empty() && !same_origin(request, origin))
+    if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none") {
+        syslog(LOG_WARNING, "API request rejected: origin_policy=fetch_site method=%s op=%s",
+               input.method.c_str(), input.op.c_str());
         return failure(403, "Cross-origin requests are not allowed");
-    if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none")
-        return failure(403, "Cross-origin requests are not allowed");
+    }
+    if (!origin.empty()) {
+        const char* reason = origin_rejection_reason(request, origin, fetch_site == "same-origin");
+        if (reason) {
+            syslog(LOG_WARNING,
+                   "API request rejected: origin_policy=%s fetch_metadata=%s method=%s op=%s",
+                   reason, fetch_site.empty() ? "missing" : fetch_site.c_str(),
+                   input.method.c_str(), input.op.c_str());
+            return failure(403, "Cross-origin requests are not allowed");
+        }
+    }
 
     std::string content_length;
     if (!bounded_param(request, "CONTENT_LENGTH", 24, content_length))

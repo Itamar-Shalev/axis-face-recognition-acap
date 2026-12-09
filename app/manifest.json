@@ -21,8 +21,8 @@
       "vendorId": "__VENDOR_ID__",
       "vendorUrl": "https://github.com/Itamar-Shalev/axis-face-recognition-acap",
       "runMode": "respawn",
-      "runOptions": "model/face_detection_yunet_2023mar.onnx --fps 3 --score 0.8 --nms 0.3 --top-k 500 --recognition-model model/face_recognition_sface_2021dec.onnx --gallery localdata/gallery.json --match-threshold 0.5 --max-faces 5",
-      "version": "0.2.1",
+      "runOptions": "model/face_detection_yunet_2023mar.onnx --fps 15 --score 0.8 --nms 0.3 --top-k 500 --recognition-model model/face_recognition_sface_2021dec.onnx --gallery localdata/gallery.json --match-threshold 0.5 --max-faces 5",
+      "version": "0.2.2",
       "compatibleOsVersions": [
         {
           "min": "13.0.114",

@@ -5,6 +5,7 @@
 #include "detection_utils.hpp"
 #include "event_dispatch.hpp"
 #include "http_api.hpp"
+#include "performance_utils.hpp"
 #include "third_party/json.hpp"
 
 #include <memory>
@@ -47,6 +48,7 @@ public:
     HttpResponse handle(const HttpRequest& request);
     std::vector<VisibleFace> publish_frame(std::vector<FaceSample> samples,
         std::string jpeg, int width, int height, double inference_ms);
+    void record_performance(const PerformanceSample& performance);
     void set_error(const std::string& error);
     void set_running(bool running);
     void reload_gallery();
