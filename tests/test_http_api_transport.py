@@ -12,8 +12,10 @@ The fixture is test-only and must not be packaged into the ACAP.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -68,6 +70,7 @@ def receive_response(connection: socket.socket) -> bytes:
 class Fixture:
     def __init__(self, executable: str, path: Path):
         self.path = path
+        self.csrf_token: str | None = None
         environment = dict(os.environ, FCGI_SOCKET_NAME=str(path))
         self.process = subprocess.Popen(
             [executable], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -105,6 +108,8 @@ class Fixture:
                            "HTTP_X_FACELAB_REQUEST": "1",
                            "HTTP_ORIGIN": "https://10.0.0.23",
                            "HTTP_SEC_FETCH_SITE": "same-origin"})
+            if self.csrf_token is not None:
+                values["HTTP_X_FACELAB_CSRF"] = self.csrf_token
         for key, value in (replace or {}).items():
             if value is None:
                 values.pop(key, None)
@@ -130,8 +135,32 @@ class Fixture:
         assert headers["cache-control"].startswith("no-store")
         assert headers["x-content-type-options"] == "nosniff"
         assert headers["cross-origin-resource-policy"] == "same-origin"
-        assert "access-control-allow-origin" not in headers
+        assert not any(name.startswith("access-control-") for name in headers)
         return status, headers, response_body
+
+    def session(self, replace: dict[str, str | None] | None = None) -> str:
+        status, headers, body = self.request(query="op=session", replace=replace)
+        assert status == 200, "Session bootstrap must succeed"
+        assert headers["content-type"] == "application/json"
+        data = json.loads(body)
+        assert data["ok"] is True
+        token = data.get("csrf_token")
+        assert isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token), "Invalid session token format"
+        assert token not in str(headers), "Session token must not appear in response headers"
+        self.csrf_token = token
+        return token
+
+    def mutations(self) -> int:
+        status, _, body = self.request()
+        assert status == 200
+        assert self.csrf_token is None or self.csrf_token.encode() not in body
+        return json.loads(body)["mutation_count"]
+
+    def restart(self) -> None:
+        assert self.process.stdin is not None and self.process.stdout is not None
+        self.process.stdin.write("restart\n")
+        self.process.stdin.flush()
+        assert self.process.stdout.readline().strip() == "RESTARTED"
 
     def stop(self, *, expect_path_removed: bool = True) -> int:
         if self.process.poll() is not None:
@@ -158,12 +187,24 @@ def run(executable: str) -> None:
         try:
             def check(expected: int, **kwargs) -> tuple[dict[str, str], bytes]:
                 nonlocal passed
+                before = fixture.mutations() if kwargs.get("method") == "POST" and expected >= 400 else None
                 actual, headers, body = fixture.request(**kwargs)
-                assert actual == expected, (kwargs, expected, actual, body)
+                operation = kwargs.get("query", "op=state").split("&", 1)[0]
+                assert actual == expected, (operation, expected, actual)
+                if before is not None:
+                    assert fixture.mutations() == before, "A rejected POST must not reach the mutation handler"
+                    assert fixture.csrf_token is None or fixture.csrf_token.encode() not in body
                 passed += 1
                 return headers, body
 
             check(200)
+            first_token = fixture.session()
+            assert fixture.session() == first_token, "Bootstrap must not invalidate other open tabs"
+            passed += 2
+            check(405, method="POST", query="op=session", body=b"{}")
+            check(405, method="OPTIONS", query="op=session")
+            check(400, query="op=session&csrf_token=" + first_token)
+            check(400, query="op=session", body=b"x")
             _, body = check(200, query="op=frame&seq=7")
             assert body == b"\xff\xd8\x00\xff\xd9", "Binary response must be byte-exact"
             headers, _ = check(200, query="op=gallery_export")
@@ -189,21 +230,58 @@ def run(executable: str) -> None:
                                        "HTTP_ORIGIN": "https://CAMERA.local:8443"})
             check(200, **post, replace={"HTTP_HOST": "[2001:db8::23]",
                                        "HTTP_ORIGIN": "https://[2001:db8::23]"})
-            # FastCGI metadata may describe an internal HTTP hop even though
-            # the browser accesses the application through HTTPS.
+            # A token is obtained by reading the authenticated, no-CORS API.
+            # It remains valid when FastCGI drops Fetch Metadata and describes
+            # an internal HTTP hop instead of the browser-visible HTTPS origin.
             internal_http = {"HTTPS": None, "REQUEST_SCHEME": "http", "SERVER_PORT": "80"}
             check(200, **post, replace=internal_http)
             check(200, method="POST", query="op=enroll", body=b"{}", replace=internal_http)
             check(200, **post, replace={"HTTPS": None, "SERVER_PORT": None})
-            check(403, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": None})
-            check(403, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": "none"})
-            check(403, **post, replace={"HTTP_ORIGIN": "http://10.0.0.23",
+            check(200, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": None})
+            check(200, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": "none"})
+            check(200, **post, replace={"HTTP_ORIGIN": "http://10.0.0.23",
                                        "HTTP_SEC_FETCH_SITE": None})
-            for origin in ["https://other.example", "null",
-                           "https://10.0.0.23:444", "https://10.0.0.23/", "https://x@10.0.0.23"]:
+            missing_metadata = {"HTTP_HOST": None, "SERVER_NAME": None, "HTTPS": None,
+                                "REQUEST_SCHEME": None, "SERVER_PORT": None,
+                                "HTTP_SEC_FETCH_SITE": None, "HTTP_ORIGIN": "https://10.0.0.23"}
+            rewritten_metadata = {**internal_http, "HTTP_HOST": "127.0.0.1:8080",
+                                  "SERVER_NAME": "internal.invalid", "HTTP_SEC_FETCH_SITE": None}
+            for metadata in [missing_metadata, rewritten_metadata]:
+                assert fixture.session(metadata) == first_token
+                passed += 1
+                for operation in ["settings", "enroll"]:
+                    before = fixture.mutations()
+                    _, saved_body = check(200, method="POST", query="op=" + operation,
+                                          body=b'{"name":"fixture"}', replace=metadata)
+                    assert saved_body == b'{"size":18}'
+                    assert fixture.mutations() == before + 1
+            # Origin syntax is still constrained. A valid token never permits
+            # an explicit cross-site signal or opaque/malformed browser origin.
+            for origin in ["null", "https://10.0.0.23/", "https://x@10.0.0.23",
+                           "file://10.0.0.23", "https://10.0.0.23?query", "https://10.0.0.23#fragment",
+                           "https://[invalid]", "https://10.0.0.23:0", "https://10.0.0.23:65536"]:
                 check(403, **post, replace={"HTTP_ORIGIN": origin})
+                check(403, query="op=session", replace={"HTTP_ORIGIN": origin})
             for fetch_site in ["cross-site", "same-site", "unexpected"]:
                 check(403, **post, replace={"HTTP_SEC_FETCH_SITE": fetch_site})
+                check(403, query="op=session", replace={"HTTP_SEC_FETCH_SITE": fetch_site})
+                check(403, **post, replace={**missing_metadata, "HTTP_SEC_FETCH_SITE": fetch_site})
+            # GET endpoints other than the bootstrap retain their stricter
+            # Origin policy; the new write token does not enable CORS reads.
+            check(403, replace={"HTTP_ORIGIN": "https://other.example"})
+            check(403, replace={"HTTP_ORIGIN": "https://10.0.0.23:444"})
+            wrong_token = ("0" if first_token[0] != "0" else "1") + first_token[1:]
+            for invalid_token in [None, "", "x", "g" * 64, wrong_token, first_token[:-1],
+                                  first_token + "0", "A" * 64, "1" * 4096]:
+                check(403, **post, replace={"HTTP_X_FACELAB_CSRF": invalid_token})
+                check(403, **post, replace={**missing_metadata, "HTTP_X_FACELAB_CSRF": invalid_token})
+            # A credential in the URL never substitutes for the custom header.
+            check(400, method="POST", query="op=enroll&csrf_token=" + first_token, body=b"{}",
+                  replace={"HTTP_X_FACELAB_CSRF": None})
+            # Rejection happens before reading a declared body, as well as
+            # before invoking the fixture's mutation handler.
+            check(403, method="POST", query="op=enroll", replace={"CONTENT_LENGTH": "123",
+                                                                  "HTTP_X_FACELAB_CSRF": None})
             check(403, **post, replace={"HTTP_X_FACELAB_REQUEST": None})
             check(403, **post, replace={"HTTP_X_FACELAB_REQUEST": "true"})
             check(415, **post, replace={"CONTENT_TYPE": "application/x-www-form-urlencoded"})
@@ -220,6 +298,29 @@ def run(executable: str) -> None:
             assert body == b'{"size":131072}'
             check(413, method="POST", query="op=gallery_import", body=b"{}",
                   replace={"CONTENT_LENGTH": str(64 * 1024 * 1024 + 1)})
+            # Two independently running applications must not accept each
+            # other's write tokens, even with identical browser metadata.
+            other = Fixture(executable, Path(directory) / "other.sock")
+            try:
+                other_token = other.session()
+                assert other_token != first_token
+                passed += 1
+                check(403, **post, replace={"HTTP_X_FACELAB_CSRF": other_token})
+                assert other.request(method="POST", query="op=settings", body=b"{}",
+                                     replace={"HTTP_X_FACELAB_CSRF": first_token})[0] == 403
+                assert other.mutations() == 0
+                passed += 1
+                assert other.stop() < 1500
+            finally:
+                other.abort()
+            # Restart the same HttpApi instance. Token rotation must happen at
+            # start(), not merely in its constructor or the fixture process.
+            fixture.restart()
+            new_token = fixture.session()
+            assert new_token != first_token
+            passed += 1
+            check(403, **post, replace={"HTTP_X_FACELAB_CSRF": first_token})
+            check(200, **post, replace=missing_metadata)
             assert fixture.stop() < 1500, "Idle stop must wake a blocking accept promptly"
             passed += 1
         finally:
@@ -228,9 +329,13 @@ def run(executable: str) -> None:
         # A client stalls after headers, while FCGX_GetStr waits for its JSON.
         # Stopping must complete despite the unfinished request.
         fixture = Fixture(executable, path)
+        reopened_token = fixture.session()
+        assert reopened_token not in (first_token, new_token), "A fresh process must generate a new token"
+        passed += 1
         partial = fixture.connect({"REQUEST_METHOD": "POST", "QUERY_STRING": "op=settings",
                                    "CONTENT_LENGTH": "123", "CONTENT_TYPE": "application/json",
-                                   "HTTP_X_FACELAB_REQUEST": "1"})
+                                   "HTTP_X_FACELAB_REQUEST": "1",
+                                   "HTTP_X_FACELAB_CSRF": reopened_token})
         try:
             time.sleep(0.05)
             assert fixture.stop() < 7500, "A stalled body must not block application shutdown"

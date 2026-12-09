@@ -13,7 +13,7 @@ dependencies and runs these commands.
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 node --check app/html/app.js
-node --test tests/test_live_preview.cjs
+node --test tests/test_api_session.cjs tests/test_live_preview.cjs
 g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
 g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
 g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_performance_utils.cpp -o /tmp/test_performance_utils
@@ -41,11 +41,14 @@ python3 tests/test_http_api_transport.py /tmp/http_api_fixture
 - The runtime integration suite uses the real storage/API/decision code with an
   explicit event-dispatch test stub. It covers enrollment, backup/import,
   persistence, FIFO independence, validation, permissions and callback reentry.
-- The request-policy suite validates methods, query decoding, cross-origin
-  protections, limits and response header safety. The transport suite speaks
-  the actual FastCGI protocol to the real adapter through a Unix socket, including
-  same-origin HTTPS mutations with missing/internal HTTP scheme metadata and
-  rejection of foreign origins.
+- The request-policy suite validates methods, query decoding, write capabilities,
+  cross-site protections, limits and response header safety. The transport suite
+  speaks real FastCGI through a Unix socket. It covers token bootstrap, missing or
+  rewritten proxy metadata, rejected mutations, other-instance/stale tokens,
+  token rotation on restart, and the existing socket lifecycle tests.
+- The frontend write-session suite executes the shipped transport helper. It
+  checks fresh authenticated bootstrap, a single protected POST, shared timeout,
+  fail-closed session errors and no automatic replay after an ambiguous failure.
 - The event suite compiles the real dispatcher without native AXIS APIs and
   tests HTTP results, timeout, queue bounds, reconfiguration, certificate trust
   and TLS hostname verification against temporary local receivers.

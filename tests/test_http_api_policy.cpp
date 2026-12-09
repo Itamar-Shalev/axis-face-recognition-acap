@@ -11,6 +11,7 @@
 namespace {
 using Environment = std::map<std::string, std::string>;
 int checks = 0;
+const std::string test_write_token(64, 'a');
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -22,7 +23,8 @@ struct Prepared {
     std::size_t length = 0;
 };
 
-Prepared verify(Environment environment, int expected) {
+Prepared verify(Environment environment, int expected,
+                const std::string& write_token = test_write_token) {
     std::vector<std::string> entries;
     for (const auto& pair : environment) entries.push_back(pair.first + "=" + pair.second);
     std::vector<char*> pointers;
@@ -31,7 +33,7 @@ Prepared verify(Environment environment, int expected) {
     FCGX_Request raw{};
     raw.envp = pointers.data();
     Prepared result;
-    const auto error = face_lab::prepare_request(raw, result.request, result.length);
+    const auto error = face_lab::prepare_request(raw, result.request, result.length, write_token);
     const int actual = error ? error->status : 200;
     require(actual == expected,
             "Expected " + std::to_string(expected) + ", received " + std::to_string(actual) +
@@ -50,6 +52,7 @@ Environment post_request(const std::string& op = "settings") {
     result["CONTENT_LENGTH"] = "2";
     result["CONTENT_TYPE"] = "application/json";
     result["HTTP_X_FACELAB_REQUEST"] = "1";
+    result["HTTP_X_FACELAB_CSRF"] = test_write_token;
     result["HTTP_ORIGIN"] = "https://10.0.0.23";
     result["HTTP_SEC_FETCH_SITE"] = "same-origin";
     return result;
@@ -95,21 +98,21 @@ void test_origin_and_csrf() {
     verify(input, 200);
     input.erase("HTTP_ORIGIN");
     input.erase("HTTP_SEC_FETCH_SITE");
-    verify(input, 200);  // Authenticated non-browser API clients are permitted.
-    for (const std::string origin : {"https://other.example", "null",
-             "https://10.0.0.23:444", "https://10.0.0.23/", "https://x@10.0.0.23",
+    verify(input, 200);  // Non-browser API clients must also obtain a write token.
+    for (const std::string origin : {"null",
+             "https://10.0.0.23/", "https://x@10.0.0.23",
              "https://10.0.0.23?query", "https://10.0.0.23#fragment", "https://10.0.0.23:0",
              "https://10.0.0.23:65536", "https://[abc]", "https://10.0.0.23\r\n"}) {
         input = post_request();
         input["HTTP_ORIGIN"] = origin;
         verify(input, 403);
     }
-    // Cross-scheme browser requests cannot carry Sec-Fetch-Site:same-origin.
-    // Without that browser signal the server must still compare the scheme.
+    // The token establishes same-origin read access independently of backend
+    // scheme reconstruction, including when Fetch Metadata is unavailable.
     input = post_request();
     input["HTTP_ORIGIN"] = "http://10.0.0.23";
     input.erase("HTTP_SEC_FETCH_SITE");
-    verify(input, 403);
+    verify(input, 200);
     for (const std::string site : {"same-site", "cross-site", "unknown"}) {
         input = post_request();
         input["HTTP_SEC_FETCH_SITE"] = site;
@@ -152,20 +155,24 @@ void test_fastcgi_scheme_metadata() {
         input.erase("SERVER_PORT");
         verify(input, 200);
 
-        // A missing or user-navigation Fetch Metadata header cannot override
-        // absent/contradictory scheme metadata. Forwarded headers do not help.
+        // A valid token resolves this real compatibility gap in 0.2.2. The
+        // camera may omit Fetch Metadata and all external scheme information.
         input.erase("HTTP_SEC_FETCH_SITE");
-        verify(input, 403);
+        verify(input, 200);
         input["REQUEST_SCHEME"] = "http";
         input["SERVER_PORT"] = "80";
         input["HTTP_X_FORWARDED_PROTO"] = "https";
         input["HTTP_FORWARDED"] = "proto=https;host=10.0.0.23";
-        verify(input, 403);
+        verify(input, 200);
         input["HTTP_SEC_FETCH_SITE"] = "none";
-        verify(input, 403);
+        verify(input, 200);
 
-        // A real cross-origin request remains denied even when the camera's
-        // Host header equals Origin or its backend scheme is unavailable.
+        // Forwarded headers never substitute for a missing capability.
+        input.erase("HTTP_X_FACELAB_CSRF");
+        verify(input, 403);
+        input["HTTP_X_FACELAB_CSRF"] = test_write_token;
+
+        // Explicit cross-origin metadata remains denied even with a token.
         for (const std::string site : {"same-site", "cross-site"}) {
             input["HTTP_SEC_FETCH_SITE"] = site;
             verify(input, 403);
@@ -182,14 +189,14 @@ void test_fastcgi_scheme_metadata() {
     input["HTTP_ORIGIN"] = "https://CAMERA.local:8443";
     verify(input, 200);
     input["HTTP_ORIGIN"] = "https://camera.local";
-    verify(input, 403);
+    verify(input, 200);
     input["HTTP_HOST"] = "[2001:db8::23]:8443";
     input["HTTP_ORIGIN"] = "https://[2001:0db8:0:0:0:0:0:23]:8443";
     verify(input, 200);
     input["HTTP_ORIGIN"] = "https://[2001:db8::23]:9443";
-    verify(input, 403);
+    verify(input, 200);
     input["HTTP_ORIGIN"] = "https://[2001:db8::24]:8443";
-    verify(input, 403);
+    verify(input, 200);
 
     input = post_request();
     input.erase("HTTPS");
@@ -198,12 +205,12 @@ void test_fastcgi_scheme_metadata() {
     input["SERVER_NAME"] = "10.0.0.23";
     verify(input, 200);
     input["SERVER_NAME"] = "internal.example";
-    verify(input, 403);
+    verify(input, 200);
     input.erase("SERVER_NAME");
     input["HTTP_X_FORWARDED_HOST"] = "10.0.0.23";
-    verify(input, 403);
+    verify(input, 200);
     input["HTTP_HOST"] = "other.example";
-    verify(input, 403);
+    verify(input, 200);
     input["HTTP_HOST"] = "10.0.0.23";
     input["HTTP_ORIGIN"] = "null";
     verify(input, 403);
@@ -229,6 +236,68 @@ void test_fastcgi_scheme_metadata() {
     input["REQUEST_SCHEME"] = "http";
     input["HTTP_ORIGIN"] = "http://camera.local:8443";
     verify(input, 200);
+}
+
+void test_write_sessions() {
+    std::string first, second;
+    require(face_lab::create_write_token(first), "OS random token generation must succeed");
+    require(face_lab::create_write_token(second), "A second token must be generated");
+    require(first.size() == 64 && first.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "Token must contain 256 bits encoded as lower-case hex");
+    require(first != second, "Separate API runtimes must have different tokens");
+    require(face_lab::write_token_matches(first, first), "Identical token must match");
+    require(!face_lab::write_token_matches(first, second), "Wrong-runtime token must fail");
+    require(!face_lab::write_token_matches("", ""), "An uninitialized session must never authorize");
+    for (std::size_t index : {std::size_t(0), std::size_t(63)}) {
+        auto changed = first;
+        changed[index] = first[index] == 'a' ? 'b' : 'a';
+        require(!face_lab::write_token_matches(first, changed), "Every token byte must be checked");
+    }
+
+    for (const auto& op : face_lab::kPostOperations) {
+        auto input = post_request(std::string(op));
+        verify(input, 200);
+        input.erase("HTTP_X_FACELAB_CSRF");
+        verify(input, 403);
+        for (const std::string& invalid : {std::string(), std::string(64, 'b'),
+                std::string(63, 'a'), std::string(65, 'a'), std::string(64, 'A'), std::string("null")}) {
+            input["HTTP_X_FACELAB_CSRF"] = invalid;
+            verify(input, 403);
+        }
+        input["HTTP_X_FACELAB_CSRF"] = test_write_token;
+        verify(input, 403, second);  // Previous runtime's token.
+        verify(input, 403, "");
+    }
+
+    auto session = get_request("op=session");
+    session["HTTP_ORIGIN"] = "https://external-camera.example:8443";
+    session["HTTP_HOST"] = "internal-camera:80";
+    session.erase("HTTPS");
+    session["SERVER_PORT"] = "80";
+    verify(session, 200);  // Read-only bootstrap works through the same proxy.
+    session.erase("HTTP_HOST");
+    session.erase("SERVER_PORT");
+    verify(session, 200);
+    for (const std::string site : {"cross-site", "same-site", "unexpected"}) {
+        session["HTTP_SEC_FETCH_SITE"] = site;
+        verify(session, 403);
+    }
+    session.erase("HTTP_SEC_FETCH_SITE");
+    session["HTTP_ORIGIN"] = "null";
+    verify(session, 403);
+    verify(post_request("session"), 405);
+    verify(get_request("op=session&callback=steal"), 400);
+    verify(get_request("op=session&csrf_token=" + test_write_token), 400);
+
+    // No compatibility relaxation is applied to existing read-only endpoints.
+    auto read = get_request();
+    read["HTTP_ORIGIN"] = "https://other.example";
+    verify(read, 403);
+    read["HTTP_ORIGIN"] = "http://10.0.0.23";
+    verify(read, 403);
+    read["HTTP_ORIGIN"] = "https://10.0.0.23";
+    read.erase("HTTP_HOST");
+    verify(read, 403);
 }
 
 void test_body_limits() {
@@ -287,6 +356,7 @@ int main() {
         test_queries_and_methods();
         test_origin_and_csrf();
         test_fastcgi_scheme_metadata();
+        test_write_sessions();
         test_body_limits();
         test_response_headers();
         std::cout << "Passed " << checks << " HTTP request policy checks\n";
