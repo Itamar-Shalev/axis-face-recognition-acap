@@ -286,7 +286,7 @@ int run(const facelab::Config& config) {
     if (!vdo_stream_start(stream.get(), error.out()))
         throw std::runtime_error("Cannot start VDO stream: " + error.message());
     StopStream stop{stream.get()};
-    syslog(LOG_INFO, "Face Recognition Lab 0.2.0: RGB %ux%u pitch=%u, detector %dx%d, CPU, requested_fps=%.1f. Open Apps > Face Recognition Lab > Open.",
+    syslog(LOG_INFO, "Face Recognition Lab 0.2.1: RGB %ux%u pitch=%u, detector %dx%d, CPU, requested_fps=%.1f. Open Apps > Face Recognition Lab > Open.",
         width, height, pitch, detector_size.width, detector_size.height, config.fps);
     auto last_frame = Clock::now();
     auto last_report = last_frame;
