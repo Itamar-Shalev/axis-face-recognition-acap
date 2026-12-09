@@ -9,12 +9,16 @@
     polling: false, repoll: false, view: 'live', captureFilter: 'all',
     selected: new Set(), enrollIds: [], personId: null, settingsDirty: false,
     savedSettings: {}, frameLoading: false, requestedFrame: null,
-    displayedSeq: null, frameUrl: null, frameGeneration: 0, lastFrameReceived: 0,
+    displayedSeq: null, frameUrl: null, frameGeneration: 0, frameController: null, lastFrameReceived: 0,
     lastReceived: 0, renderKeys: {}, confirmAction: null,
     mqtt: {working: false, connection: null, clientState: null, clientCheckedAt: null, config: null, configCheckedAt: null, clientVersion: null, eventVersion: null, error: ''},
   };
   const titles = {live: 'Live overview', captures: 'Face captures', people: 'Registered people', events: 'Recognition events', settings: 'Settings'};
   const fieldDefinitions = [
+    ['performance-fields', 'analysis_fps', 'Requested analysis FPS', 'number', 1, 15, 1, 'Maximum analysis frames per second. The Analysis speed tile reports measured throughput; smooth video has its own 25 FPS target.'],
+    ['performance-fields', 'cpu_threads', 'CPU threads', 'number', 1, 4, 1, 'Threads available to the face models. The camera limits this to its available CPUs. Other apps share these resources.'],
+    ['performance-fields', 'detector_width', 'Face detector input size', 'select', null, null, null, 'Longest side in pixels. A smaller input reduces detector work but can miss smaller or more distant faces.'],
+    ['performance-fields', 'max_identity_faces', 'Faces compared per analysis frame', 'number', 1, 20, 1, 'Maximum faces sent to identity comparison in one analyzed frame. More faces add processing time.'],
     ['recognition-fields', 'detection_threshold', 'Minimum detection score', 'number', 0.5, 0.99, 0.01, 'A detector score from 0 to 1. Only scores at or above this value are considered.'],
     ['recognition-fields', 'match_threshold', 'Minimum similarity', 'number', 0.1, 0.99, 0.01, 'Cosine similarity required for a known identity. For example, 0.50 is displayed as a 50% similarity score; it is not a probability.'],
     ['recognition-fields', 'match_margin', 'Separation from next person', 'number', 0, 0.5, 0.01, 'Minimum difference between the best and second-best identity scores.'],
@@ -31,6 +35,268 @@
     ['integration-fields', 'webhook_enabled', 'Enable webhook delivery', 'checkbox', null, null, null, 'Send event JSON to your configured endpoint. HTTPS protects its contents in transit.'],
     ['integration-fields', 'webhook_url', 'Webhook URL', 'url', null, null, null, 'Use the endpoint of the application that should receive recognition events.'],
   ];
+
+  // BEGIN PREVIEW TRANSPORT
+  // VAPIX HTTP video uses camera authentication and never passes through the
+  // inference worker. MJPEG is a bounded fallback for devices/browsers without
+  // MP4-over-HTTP playback. Only the most recent decoded JPEG is displayed.
+  class MjpegParser {
+    constructor(contentType, onFrame) {
+      const match = /boundary=(?:"([^"\r\n]+)"|([^;\s]+))/i.exec(contentType || '');
+      const boundary = match && (match[1] || match[2]);
+      if (!/^multipart\/x-mixed-replace\b/i.test(contentType || '') || !boundary || boundary.length > 200) throw new Error('The camera did not return an MJPEG stream.');
+      this.boundary = new TextEncoder().encode('--' + boundary);
+      this.buffer = new Uint8Array(0); this.length = null; this.onFrame = onFrame; this.ended = false;
+    }
+    find(bytes) {
+      outer: for (let i = 0; i <= this.buffer.length - bytes.length; i += 1) {
+        for (let j = 0; j < bytes.length; j += 1) if (this.buffer[i + j] !== bytes[j]) continue outer;
+        return i;
+      }
+      return -1;
+    }
+    push(chunk) {
+      if (this.ended) return;
+      if (this.buffer.length + chunk.length > 4 * 1024 * 1024) throw new Error('The camera MJPEG frame exceeds the preview limit.');
+      const combined = new Uint8Array(this.buffer.length + chunk.length);
+      combined.set(this.buffer); combined.set(chunk, this.buffer.length); this.buffer = combined;
+      const separator = new Uint8Array([13, 10, 13, 10]);
+      while (this.buffer.length) {
+        if (this.length !== null) {
+          if (this.buffer.length < this.length) return;
+          const frame = this.buffer.slice(0, this.length);
+          this.buffer = this.buffer.slice(this.length); this.length = null;
+          if (frame[0] !== 0xff || frame[1] !== 0xd8 || frame[frame.length - 2] !== 0xff || frame[frame.length - 1] !== 0xd9) throw new Error('The camera returned an invalid preview image.');
+          this.onFrame(frame);
+          continue;
+        }
+        const boundaryAt = this.find(this.boundary);
+        if (boundaryAt < 0) {
+          if (this.buffer.length > 8192) throw new Error('The camera returned invalid MJPEG headers.');
+          return;
+        }
+        if (boundaryAt > 0) this.buffer = this.buffer.slice(boundaryAt);
+        if (this.buffer.length < this.boundary.length + 2) return;
+        if (this.buffer[this.boundary.length] === 45 && this.buffer[this.boundary.length + 1] === 45) { this.ended = true; return; }
+        const headerEnd = this.find(separator);
+        if (headerEnd < 0) {
+          if (this.buffer.length > 8192) throw new Error('The camera returned oversized MJPEG headers.');
+          return;
+        }
+        const headers = new TextDecoder().decode(this.buffer.slice(this.boundary.length, headerEnd));
+        const lengths = [...headers.matchAll(/^Content-Length:\s*(\d+)\s*$/gim)];
+        const length = lengths.length === 1 ? Number(lengths[0][1]) : 0;
+        if (!/^Content-Type:\s*image\/jpeg\s*$/im.test(headers) || !Number.isSafeInteger(length) || length < 4 || length > 2 * 1024 * 1024) throw new Error('The camera returned unsupported MJPEG frame headers.');
+        this.length = length; this.buffer = this.buffer.slice(headerEnd + 4);
+      }
+    }
+  }
+
+  class CameraPreview {
+    constructor(video, image, update) {
+      this.video = video; this.image = image; this.update = update;
+      this.active = false; this.key = ''; this.generation = 0; this.retryCount = 0;
+      this.frameUrl = null; this.controller = null; this.watch = null; this.retryTimer = null; this.frameCallback = null;
+    }
+    start(mode, resolution) {
+      const safeMode = mode === 'mjpeg' ? 'mjpeg' : 'auto';
+      const safeResolution = resolution === '1920x1080' ? resolution : '1280x720';
+      const key = safeMode + ':' + safeResolution;
+      if (this.active && this.key === key) return;
+      this.stop(); this.active = true; this.key = key; this.mode = safeMode; this.resolution = safeResolution; this.retryCount = 0;
+      this.attempt(safeMode === 'mjpeg' ? 'mjpeg' : 'h264');
+    }
+    stop() {
+      this.active = false; this.key = ''; clearTimeout(this.retryTimer); this.retryTimer = null;
+      this.release();
+    }
+    release() {
+      this.generation += 1; clearInterval(this.watch); this.watch = null;
+      if (this.controller) this.controller.abort(); this.controller = null;
+      if (this.frameCallback !== null && this.video.cancelVideoFrameCallback) this.video.cancelVideoFrameCallback(this.frameCallback);
+      this.frameCallback = null;
+      this.video.onloadeddata = null; this.video.onerror = null; this.video.onended = null;
+      this.video.pause(); this.video.removeAttribute('src'); this.video.load(); this.video.hidden = true;
+      this.image.hidden = true; this.image.removeAttribute('src');
+      if (this.frameUrl) URL.revokeObjectURL(this.frameUrl); this.frameUrl = null;
+    }
+    current(generation) { return this.active && this.generation === generation; }
+    detail(fps) {
+      const source = this.transport === 'h264' ? 'Camera H.264' : this.mode === 'auto' ? 'Camera MJPEG fallback' : 'Camera MJPEG';
+      const measured = fps !== null ? ' · ' + fps.toFixed(1) + (this.transport === 'mjpeg' ? ' FPS decoded' : ' FPS displayed') : this.transport === 'h264' && !this.video.requestVideoFrameCallback ? ' · displayed FPS unavailable in this browser' : '';
+      return source + ' · ' + this.resolution.replace('x', ' × ') + ' · up to 25 FPS requested' + measured + (this.transport === 'mjpeg' ? ' · higher network use' : '');
+    }
+    attempt(transport, reason = '') {
+      if (!this.active) return;
+      this.release(); this.transport = transport; this.startedAt = Date.now(); this.lastFrameAt = 0;
+      this.frames = 0; this.measuredFrames = 0; this.measuredAt = this.startedAt; this.lastVideoTime = -1;
+      const generation = this.generation;
+      this.update('connecting', this.detail(null), reason || 'Opening the camera’s video stream.');
+      this.watch = setInterval(() => {
+        if (!this.current(generation)) return;
+        const now = Date.now();
+        if (transport === 'h264' && !this.video.requestVideoFrameCallback && this.video.readyState >= 2 && this.video.videoWidth && this.video.currentTime !== this.lastVideoTime) {
+          this.lastVideoTime = this.video.currentTime; this.lastFrameAt = now;
+          this.show();
+        }
+        if (transport === 'h264' && this.video.readyState >= 2 && this.lastFrameAt) {
+          // Keep a delayed browser from accumulating an ever-growing live buffer.
+          try {
+            const buffered = this.video.buffered;
+            if (buffered.length) {
+              const range = buffered.length - 1, end = buffered.end(range);
+              if (Number.isFinite(end) && end - this.video.currentTime > 2) this.video.currentTime = Math.max(buffered.start(range), end - 0.3);
+            }
+          } catch (_) { /* the live range may no longer be seekable */ }
+        }
+        if ((!this.lastFrameAt && now - this.startedAt > 10000) || (this.lastFrameAt && now - this.lastFrameAt > 8000)) {
+          this.failed(generation, 'No recent video frames arrived.'); return;
+        }
+        if (this.lastFrameAt && now - this.measuredAt >= 1000) {
+          const canMeasure = transport === 'mjpeg' || !!this.video.requestVideoFrameCallback;
+          const fps = canMeasure ? Math.max(0, this.frames - this.measuredFrames) * 1000 / (now - this.measuredAt) : null;
+          this.measuredFrames = this.frames; this.measuredAt = now;
+          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), 'Waiting for the camera video to resume.');
+        }
+      }, 1000);
+      if (transport === 'h264') this.h264(generation); else this.mjpeg(generation);
+    }
+    show() {
+      this.video.hidden = this.transport !== 'h264'; this.image.hidden = this.transport !== 'mjpeg';
+    }
+    arrived(generation) {
+      if (!this.current(generation)) return;
+      const first = !this.lastFrameAt; this.lastFrameAt = Date.now(); this.frames += 1; this.retryCount = 0;
+      this.show(); if (first) this.update('live', this.detail(null), '');
+    }
+    h264(generation) {
+      const video = this.video;
+      const url = new URL('/axis-cgi/media.cgi', location.origin);
+      for (const [key, value] of Object.entries({container: 'mp4', videocodec: 'h264', audio: '0', resolution: this.resolution, fps: '25', videozfpsmode: 'fixed'})) url.searchParams.set(key, value);
+      video.muted = true;
+      video.onloadeddata = () => {
+        if (!this.current(generation) || video.readyState < 2 || !video.videoWidth) return;
+        // A display:none video may not submit frames to the compositor, so it
+        // cannot supply requestVideoFrameCallback. Reveal the decoded video
+        // under the connecting overlay; LIVE still waits for its first callback.
+        video.hidden = false;
+        if (!video.requestVideoFrameCallback) this.arrived(generation);
+      };
+      video.onerror = () => this.failed(generation, 'H.264 playback was not available from this camera or browser.');
+      video.onended = () => this.failed(generation, 'The camera video stream ended.');
+      if (video.requestVideoFrameCallback) {
+        const next = () => {
+          if (!this.current(generation)) return;
+          this.arrived(generation); this.frameCallback = video.requestVideoFrameCallback(next);
+        };
+        this.frameCallback = video.requestVideoFrameCallback(next);
+      }
+      video.src = url.href;
+      const playing = video.play();
+      if (playing?.catch) playing.catch(() => this.failed(generation, 'The browser could not start H.264 playback.'));
+    }
+    async mjpeg(generation) {
+      this.controller = new AbortController();
+      const controller = this.controller;
+      let reader;
+      let pending = null, decoding = false;
+      const decodeLatest = async () => {
+        if (decoding || !pending || !this.current(generation)) return;
+        decoding = true;
+        const frame = pending; pending = null;
+        const url = URL.createObjectURL(new Blob([frame], {type: 'image/jpeg'}));
+        let keep = false;
+        try {
+          const decoded = new Image(); decoded.src = url; await decoded.decode();
+          if (!this.current(generation)) return;
+          const previous = this.frameUrl; this.frameUrl = url; this.image.src = url; keep = true;
+          if (previous) URL.revokeObjectURL(previous);
+          this.arrived(generation);
+        } catch (_) { this.failed(generation, 'A camera video frame could not be decoded.'); }
+        finally { if (!keep) URL.revokeObjectURL(url); decoding = false; if (pending && this.current(generation)) decodeLatest(); }
+      };
+      try {
+        const url = new URL('/axis-cgi/mjpg/video.cgi', location.origin);
+        for (const [key, value] of Object.entries({resolution: this.resolution, fps: '25', compression: '35'})) url.searchParams.set(key, value);
+        const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
+        if (!this.current(generation)) return;
+        if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'Sign in to the camera, then reconnect video.' : 'Camera video returned HTTP ' + response.status + '.');
+        if (!response.body?.getReader) throw new Error('This browser cannot read the camera’s compatibility stream.');
+        const parser = new MjpegParser(response.headers.get('Content-Type'), (frame) => { pending = frame; decodeLatest(); });
+        reader = response.body.getReader();
+        while (this.current(generation)) {
+          const result = await reader.read();
+          if (result.done) throw new Error('The camera video stream ended.');
+          parser.push(result.value);
+          if (parser.ended) throw new Error('The camera video stream ended.');
+        }
+      } catch (error) { if (error.name !== 'AbortError') this.failed(generation, error.message || 'Camera video could not be opened.'); }
+      finally { if (reader) { try { await reader.cancel(); } catch (_) { /* connection already closed */ } } }
+    }
+    failed(generation, message) {
+      if (!this.current(generation)) return;
+      if (this.transport === 'h264' && this.mode === 'auto') {
+        this.attempt('mjpeg', message + ' Trying the camera’s MJPEG stream.'); return;
+      }
+      const transport = this.transport;
+      this.release(); this.retryCount += 1;
+      const delay = Math.min(15000, 2000 * 2 ** Math.min(this.retryCount - 1, 3));
+      this.update('offline', this.detail(null), message + ' Retrying in ' + Math.round(delay / 1000) + ' seconds.');
+      this.retryTimer = setTimeout(() => { this.retryTimer = null; if (this.active) this.attempt(transport); }, delay);
+    }
+  }
+  // END PREVIEW TRANSPORT
+
+  const cameraPreview = new CameraPreview($('native-video'), $('live-image'), (status, detail, message) => {
+    if (isAnalysisView()) return;
+    $('stream-status').textContent = {connecting: 'CONNECTING', live: 'LIVE VIDEO', buffering: 'BUFFERING', offline: 'RETRYING'}[status];
+    $('stream-status').className = 'tiny-badge ' + (status === 'live' ? 'live' : 'offline');
+    $('preview-detail').textContent = detail;
+    $('video-empty').hidden = status === 'live' || status === 'buffering';
+    $('video-empty-title').textContent = status === 'offline' ? 'Camera video unavailable' : 'Connecting to camera video';
+    $('video-empty-description').textContent = message;
+  });
+
+  function isAnalysisView() { return $('preview-mode').value === 'analysis'; }
+
+  function cancelAnalysisFrame() {
+    state.frameGeneration += 1; state.requestedFrame = null; state.displayedSeq = null;
+    if (state.frameController) state.frameController.abort();
+    state.frameController = null;
+    if (state.frameUrl) URL.revokeObjectURL(state.frameUrl); state.frameUrl = null;
+    $('face-overlays').replaceChildren();
+  }
+
+  function syncPreview(restart = false) {
+    const analysis = isAnalysisView();
+    $('preview-resolution').disabled = analysis;
+    const enabled = state.view === 'live' && !document.hidden && !$('pause-preview').checked;
+    if (restart || !enabled || !analysis) cancelAnalysisFrame();
+    if (restart || !enabled || (analysis && cameraPreview.active)) cameraPreview.stop();
+    if (!enabled) {
+      $('live-image').hidden = true; $('video-empty').hidden = false;
+      $('stream-status').textContent = $('pause-preview').checked ? 'PREVIEW PAUSED' : 'PREVIEW STOPPED';
+      $('stream-status').className = 'tiny-badge';
+      $('video-empty-title').textContent = 'Preview paused';
+      $('video-empty-description').textContent = 'Resume the preview to open the camera video stream.';
+      $('preview-detail').textContent = 'The preview connection is closed. Analysis on the camera continues.';
+      return;
+    }
+    $('video-stage').style.aspectRatio = '16 / 9';
+    if (analysis) {
+      $('preview-help').textContent = 'This view pairs each analysis image with its own boxes. Its update rate is limited by inference and the application’s status polling.';
+      $('preview-detail').textContent = 'Analyzed images · exact frame and detection boxes · not the smooth camera stream';
+      $('stream-status').textContent = 'WAITING FOR ANALYSIS'; $('stream-status').className = 'tiny-badge';
+      $('video-empty').hidden = !!state.frameUrl;
+      $('video-empty-title').textContent = 'Waiting for an analyzed frame';
+      $('video-empty-description').textContent = 'The preview will update when the analysis engine produces a frame.';
+      if (state.snapshot) requestFrame(state.snapshot);
+    } else {
+      $('preview-help').textContent = 'Video runs independently of recognition. Any boxes drawn by the camera update at analysis speed. Select Analyzed frames + boxes to inspect the exact frame behind a result.';
+      cameraPreview.start($('preview-mode').value, $('preview-resolution').value);
+      if (state.snapshot && state.connected) renderOverlays(state.snapshot.faces, false);
+    }
+  }
 
   function node(tag, className, text) {
     const result = document.createElement(tag);
@@ -237,7 +503,24 @@
   }
 
   function eligible(capture) {
-    return capture.eligible !== false && capture.state !== 'low_quality' && qualityReasons(capture).length === 0;
+    return capture.eligible === true && capture.state !== 'low_quality' && qualityReasons(capture).length === 0;
+  }
+
+  function enrollmentReasons(capture) {
+    const descriptions = {
+      low_detection_score: 'The detector score is below the configured minimum.',
+      face_too_small: 'The face is too small. Move closer or zoom in.',
+      eyes_too_close: 'There are too few pixels between the eyes. Move closer or face the camera.',
+      image_blurred: 'The face is blurred. Check focus, lighting, and motion.',
+      face_clipped: 'The face extends outside the image. Keep the whole face in view.',
+      landmarks_clipped: 'Facial landmarks extend outside the image. Keep the whole face in view.',
+      processing_limit: 'This face exceeded the comparison limit for that frame. Choose another capture or increase Faces compared per analysis frame.',
+      alignment_failed: 'The face could not be aligned for comparison. Choose a clear, more frontal capture.',
+      recognition_disabled: 'Identity comparison was unavailable when this face was captured.',
+      not_evaluated: 'Identity features were not calculated for this capture. Choose a newer evaluated capture.',
+    };
+    const reasons = qualityReasons(capture).map((reason) => descriptions[reason] || reason.replaceAll('_', ' '));
+    return reasons.length ? reasons : eligible(capture) ? [] : ['This capture has no usable face reference. Choose a clearer, evaluated capture.'];
   }
 
   function setError(id, message) {
@@ -323,7 +606,7 @@
     });
     $('page-title').textContent = titles[state.view];
     document.title = titles[state.view] + ' · Face Recognition Lab';
-    if (state.view === 'live' && state.snapshot) requestFrame(state.snapshot);
+    syncPreview();
   }
 
   function connection(ok, message) {
@@ -338,11 +621,15 @@
       $('connection-error').textContent = message || 'Check your connection and make sure Face Recognition Lab is running.';
     }
     if (!ok) {
-      $('stream-status').textContent = 'OFFLINE';
-      $('stream-status').className = 'tiny-badge offline';
-      if (!state.frameUrl) {
-        $('video-empty-title').textContent = 'Camera unavailable';
-        $('video-empty-description').textContent = 'Live frames will resume when the connection returns.';
+      $('face-overlays').replaceChildren();
+      $('live-face-list').replaceChildren(node('span', 'muted small', 'Analysis is unavailable. Camera video has its own connection.'));
+      $('frame-timestamp').textContent = 'Analysis unavailable';
+      if (isAnalysisView()) {
+        cancelAnalysisFrame(); $('live-image').hidden = true; $('video-empty').hidden = false;
+        $('stream-status').textContent = 'ANALYSIS OFFLINE';
+        $('stream-status').className = 'tiny-badge offline';
+        $('video-empty-title').textContent = 'Analysis unavailable';
+        $('video-empty-description').textContent = 'Analyzed frames will resume when the application connection returns.';
       }
     }
     syncButtons();
@@ -404,6 +691,18 @@
     $('metric-frame-detail').textContent = camera.width && camera.height ? camera.width + ' × ' + camera.height + ' analysis' : 'Latest analyzed frame';
     $('metric-fps').textContent = number(status.fps) === null ? '—' : status.fps.toFixed(1);
     $('metric-inference').textContent = number(status.inference_ms) === null ? 'Measured on the device' : Math.round(status.inference_ms) + ' ms latest analysis';
+    const performance = number(status.performance?.total_ms) !== null && status.performance.total_ms > 0 ? status.performance : {};
+    const performanceDetails = [];
+    if (number(performance.requested_fps) !== null) performanceDetails.push('Target ' + performance.requested_fps + ' analysis FPS');
+    if (number(performance.total_ms) !== null && number(status.fps) !== null) performanceDetails.push(status.fps.toFixed(1) + ' FPS measured');
+    if (number(performance.cpu_threads) !== null) performanceDetails.push('CPU thread limit ' + performance.cpu_threads);
+    if (number(performance.detector_width) !== null) performanceDetails.push('detector ' + performance.detector_width + ' px');
+    for (const [key, label] of [['detector_ms', 'detection'], ['recognition_ms', 'quality + identity'], ['preview_ms', 'analysis preview'], ['total_ms', 'total']]) {
+      if (number(performance[key]) !== null) performanceDetails.push(Math.round(performance[key]) + ' ms ' + label);
+    }
+    if (number(performance.skipped_capture_frames) !== null) performanceDetails.push(integer(performance.skipped_capture_frames) + ' queued capture frames skipped');
+    $('performance-summary').textContent = performanceDetails.length ? performanceDetails.join(' · ') : 'Waiting for processing measurements.';
+    if (number(camera.cpu_threads_available) !== null) $('setting-cpu_threads').title = camera.cpu_threads_available + ' CPU threads available; the camera caps the active count automatically.';
     $('nav-capture-count').textContent = integer(status.captures_count ?? snapshot.captures.length);
     $('nav-people-count').textContent = integer(snapshot.people.length);
     const visibleIds = new Set(snapshot.captures.map((capture) => String(capture.id)));
@@ -421,13 +720,18 @@
     onlineButton($('export-gallery'), !snapshot.people.length);
     onlineButton($('import-gallery'));
     updateSelection();
-    requestFrame(snapshot);
-    updateStreamHealth(snapshot);
+    if (isAnalysisView()) { requestFrame(snapshot); updateStreamHealth(snapshot); }
+    else {
+      const fresh = status.running && (number(status.frame_age_seconds) === null || status.frame_age_seconds < 5);
+      if (fresh) renderOverlays(snapshot.faces, false);
+      else { $('face-overlays').replaceChildren(); $('live-face-list').replaceChildren(node('span', 'muted small', 'Waiting for recent analysis results.')); }
+      $('frame-timestamp').textContent = (fresh ? 'Latest analysis ' : 'Last analysis ') + time(status.frame_at);
+    }
     syncButtons();
   }
 
   function updateStreamHealth(snapshot) {
-    if (!state.connected || $('pause-preview').checked) return;
+    if (!isAnalysisView() || !state.connected || $('pause-preview').checked) return;
     if (number(snapshot.status.frame_age_seconds) !== null && snapshot.status.frame_age_seconds >= 5) {
       $('stream-status').textContent = 'STALE FRAME';
       $('stream-status').className = 'tiny-badge offline';
@@ -444,7 +748,7 @@
   }
 
   function requestFrame(snapshot) {
-    if (document.hidden || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
+    if (!isAnalysisView() || !state.connected || document.hidden || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
     const sequence = snapshot.status.frame_seq;
     if (sequence === undefined || sequence === null || sequence === state.displayedSeq) return;
     state.requestedFrame = snapshot;
@@ -454,10 +758,11 @@
   async function loadFrame() {
     const snapshot = state.requestedFrame;
     state.requestedFrame = null;
-    if (!snapshot || $('pause-preview').checked || document.hidden) return;
+    if (!snapshot || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden) return;
     state.frameLoading = true;
     const generation = state.frameGeneration;
     const controller = new AbortController();
+    state.frameController = controller;
     const timeout = setTimeout(() => controller.abort(), 8000);
     let objectUrl;
     try {
@@ -468,7 +773,7 @@
       const decoded = new Image();
       decoded.src = objectUrl;
       await decoded.decode();
-      if (generation !== state.frameGeneration || $('pause-preview').checked || document.hidden || !state.connected) return;
+      if (generation !== state.frameGeneration || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden || !state.connected) return;
       const previous = state.frameUrl;
       state.frameUrl = objectUrl;
       objectUrl = null;
@@ -484,7 +789,7 @@
       $('stream-status').className = 'tiny-badge live';
       if (previous) URL.revokeObjectURL(previous);
     } catch (_) {
-      if (state.connected && !$('pause-preview').checked) {
+      if (generation === state.frameGeneration && isAnalysisView() && state.connected && !$('pause-preview').checked) {
         $('stream-status').textContent = 'RETRYING';
         $('stream-status').className = 'tiny-badge offline';
         if (!state.frameUrl) {
@@ -495,17 +800,18 @@
     } finally {
       clearTimeout(timeout);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (state.frameController === controller) state.frameController = null;
       state.frameLoading = false;
       if (state.requestedFrame && state.requestedFrame.status.frame_seq !== state.displayedSeq) loadFrame();
     }
   }
 
-  function renderOverlays(faces) {
+  function renderOverlays(faces, withBoxes = true) {
     const fragment = document.createDocumentFragment();
     const labels = document.createDocumentFragment();
     for (const face of faces) {
       const box = face.bbox || {};
-      if ([box.x, box.y, box.w, box.h].every((value) => number(value) !== null)) {
+      if (withBoxes && [box.x, box.y, box.w, box.h].every((value) => number(value) !== null)) {
         const x = clamp(box.x, 0, 1), y = clamp(box.y, 0, 1);
         const overlay = node('div', 'face-box ' + faceClass(face));
         overlay.style.left = x * 100 + '%'; overlay.style.top = y * 100 + '%';
@@ -577,7 +883,7 @@
       }
       body.append(scores);
       const quality = capture.quality || {};
-      const qualityText = qualityReasons(capture).length ? qualityReasons(capture).join(', ').replaceAll('_', ' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + ' px face · Sharpness ' + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : eligible(capture) ? 'Available for enrollment' : 'Not eligible for enrollment';
+      const qualityText = !eligible(capture) ? enrollmentReasons(capture).join(' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + ' px face · Sharpness ' + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : 'Available for enrollment';
       body.append(node('p', 'capture-quality', qualityText));
       const actions = node('div', 'capture-actions');
       const register = onlineButton(node('button', 'button secondary', 'Register face'), !eligible(capture)); register.type = 'button';
@@ -707,9 +1013,10 @@
   function buildSettings() {
     for (const [container, key, title, type, min, max, step, description] of fieldDefinitions) {
       const label = node('label', type === 'checkbox' ? 'checkbox-field' : 'field');
-      const input = node('input'); input.id = 'setting-' + key; input.name = key; input.type = type; input.disabled = true;
+      const input = node(type === 'select' ? 'select' : 'input'); input.id = 'setting-' + key; input.name = key; if (type !== 'select') input.type = type; input.disabled = true;
       input.dataset.setting = key;
       if (type === 'number') { input.min = min; input.max = max; input.step = step; input.required = true; }
+      if (key === 'detector_width') for (const size of [320, 480, 640]) { const option = node('option', '', size + ' px'); option.value = String(size); input.append(option); }
       if (type === 'url') { input.placeholder = 'https://your-server.example/events'; input.maxLength = 2048; label.classList.add('full-span'); }
       if (type === 'checkbox') { const copy = node('span', 'checkbox-copy'); copy.append(node('strong', '', title), node('small', '', description)); label.append(input, copy); }
       else label.append(node('span', '', title), input, node('small', '', description));
@@ -749,7 +1056,7 @@
       const payload = {};
       for (const [, key, , type] of fieldDefinitions) {
         const input = $('setting-' + key);
-        const value = type === 'checkbox' ? input.checked : type === 'number' ? Number(input.value) : input.value.trim();
+        const value = type === 'checkbox' ? input.checked : type === 'number' || type === 'select' ? Number(input.value) : input.value.trim();
         if (value !== state.savedSettings[key]) payload[key] = value;
       }
       if ($('setting-webhook_token').value) payload.webhook_token = $('setting-webhook_token').value;
@@ -778,7 +1085,7 @@
     if (capture.person_id && state.snapshot.people.some((person) => person.id === capture.person_id)) { $('enroll-mode').value = 'existing'; $('enroll-person').value = capture.person_id; }
     const unsuitable = captures.filter((item) => !eligible(item));
     $('enroll-quality').hidden = !unsuitable.length;
-    $('enroll-quality').textContent = unsuitable.length ? 'This selection does not pass the enrollment quality checks. Choose a clearer face capture with a larger, sharper face.' : '';
+    $('enroll-quality').textContent = unsuitable.length ? 'Cannot save this selection as a reference. ' + [...new Set(unsuitable.flatMap(enrollmentReasons))].join(' ') + ' Quality-check captures are kept in history but do not contain an enrollment template.' : '';
     onlineButton($('enroll-submit'), !!unsuitable.length);
     setError('enroll-error', ''); updateEnrollMode(); $('enroll-dialog').showModal();
   }
@@ -791,6 +1098,9 @@
 
   async function enroll(event) {
     event.preventDefault();
+    if (!state.connected || !state.enrollIds.length || state.enrollIds.some((id) => !eligible(state.snapshot?.captures.find((capture) => capture.id === id) || {}))) {
+      setError('enroll-error', 'Select a current capture that passes the enrollment quality checks.'); return;
+    }
     if (!$('enroll-form').reportValidity()) return;
     await busy($('enroll-submit'), async () => {
       const payload = {capture_ids: state.enrollIds};
@@ -872,12 +1182,13 @@
     document.querySelector('.skip-link').addEventListener('click', (event) => { event.preventDefault(); $('main').focus(); });
     window.addEventListener('hashchange', navigate);
     $('reconnect-button').addEventListener('click', requestRefresh);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) requestRefresh(); });
-    $('pause-preview').addEventListener('change', () => {
-      state.frameGeneration += 1;
-      if ($('pause-preview').checked) { $('stream-status').textContent = 'PREVIEW PAUSED'; $('stream-status').className = 'tiny-badge'; }
-      else { state.displayedSeq = null; if (state.snapshot) requestFrame(state.snapshot); }
-    });
+    document.addEventListener('visibilitychange', () => { syncPreview(); if (!document.hidden) requestRefresh(); });
+    $('pause-preview').addEventListener('change', () => syncPreview(true));
+    $('preview-mode').addEventListener('change', () => syncPreview(true));
+    $('preview-resolution').addEventListener('change', () => syncPreview(true));
+    $('preview-reconnect').addEventListener('click', () => { $('pause-preview').checked = false; syncPreview(true); requestRefresh(); });
+    window.addEventListener('pagehide', () => { cancelAnalysisFrame(); cameraPreview.stop(); });
+    window.addEventListener('pageshow', () => syncPreview());
     document.querySelectorAll('[data-capture-filter]').forEach((button) => button.addEventListener('click', () => {
       state.captureFilter = button.dataset.captureFilter;
       document.querySelectorAll('[data-capture-filter]').forEach((item) => { const active = item === button; item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active)); });

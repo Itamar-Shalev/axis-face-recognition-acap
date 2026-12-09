@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="same-origin">
@@ -67,14 +67,22 @@
           <div class="live-grid">
             <article class="panel live-panel">
               <div class="panel-heading"><div class="heading-inline"><h2>Live camera</h2><span class="tiny-badge" id="stream-status">WAITING</span></div><label class="inline-toggle"><input id="pause-preview" type="checkbox"><span>Pause preview</span></label></div>
+              <div class="preview-controls">
+                <label><span>View</span><select id="preview-mode"><option value="auto">Smooth camera video</option><option value="mjpeg">Compatibility video (MJPEG)</option><option value="analysis">Analyzed frames + boxes</option></select></label>
+                <label><span>Video quality</span><select id="preview-resolution"><option value="1280x720">720p</option><option value="1920x1080">1080p</option></select></label>
+                <button class="button subtle" id="preview-reconnect" type="button">Reconnect video</button>
+              </div>
               <div class="video-stage" id="video-stage">
+                <video id="native-video" muted autoplay playsinline preload="none" aria-label="Live camera video" hidden></video>
                 <img id="live-image" alt="Current camera frame" hidden>
                 <div class="face-overlays" id="face-overlays" aria-hidden="true"></div>
-                <div class="video-empty" id="video-empty"><svg><use href="#i-face"/></svg><strong id="video-empty-title">Connecting to camera</strong><span id="video-empty-description">The live view will appear when the application sends its first frame.</span></div>
+                <div class="video-empty" id="video-empty"><svg><use href="#i-face"/></svg><strong id="video-empty-title">Connecting to camera</strong><span id="video-empty-description">Opening the camera’s live video stream.</span></div>
                 <div class="video-watermark">FACE RECOGNITION LAB</div>
               </div>
-              <div class="video-footer"><div class="legend"><span><i class="legend-dot known"></i>Known</span><span><i class="legend-dot unknown"></i>Unknown</span><span><i class="legend-dot quality"></i>Quality check</span></div><span class="muted small" id="frame-timestamp">No frame received</span></div>
-              <div id="live-face-list" class="live-face-list" aria-label="Current face results"></div>
+              <div class="preview-detail" id="preview-detail" role="status">Camera video: requesting up to 25 FPS. Analysis runs separately.</div>
+              <p class="preview-help" id="preview-help">Smooth video and recognition update independently. Select Analyzed frames + boxes to inspect the exact frame behind a recognition result.</p>
+              <div class="video-footer"><div class="legend"><span><i class="legend-dot known"></i>Known</span><span><i class="legend-dot unknown"></i>Unknown</span><span><i class="legend-dot quality"></i>Quality check</span></div><span class="muted small" id="frame-timestamp">No analysis received</span></div>
+              <div id="live-face-list" class="live-face-list" aria-label="Latest analyzed face results"></div>
             </article>
             <article class="panel recent-panel"><div class="panel-heading"><h2>Recent captures</h2><a class="text-link" href="#captures">View all <svg><use href="#i-arrow"/></svg></a></div><div id="recent-captures" class="recent-captures"><div class="empty-state compact"><svg><use href="#i-captures"/></svg><h3>No captures yet</h3><p>Qualifying faces appear here as the camera sees them.</p></div></div></article>
           </div>
@@ -104,6 +112,7 @@
         <section class="view" id="view-settings" aria-label="Application settings" hidden>
           <div class="section-intro"><div><h2>Configure this camera</h2><p>Changes are saved on the device. Review recognition and delivery behavior after adjusting settings.</p></div><span class="unsaved-pill" id="unsaved-indicator" hidden>Unsaved changes</span></div>
           <form id="settings-form" class="settings-form">
+            <fieldset class="panel settings-panel"><legend>Processing performance</legend><p class="fieldset-description">Control CPU analysis independently of the live camera video. Requested analysis FPS is a ceiling; measured throughput depends on the scene and other camera applications.</p><div id="performance-fields" class="form-grid"></div><p class="performance-summary" id="performance-summary">Waiting for processing measurements.</p><p class="fieldset-description">This build runs face models on the CPU. The ARTPEC-9 DLPU is not active for these models.</p></fieldset>
             <fieldset class="panel settings-panel"><legend>Recognition</legend><p class="fieldset-description">Control which faces qualify and when an identity is accepted.</p><div id="recognition-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Capture history</legend><p class="fieldset-description">Bound the history kept on the camera. Registered references are managed separately.</p><div id="retention-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Events &amp; integrations</legend><p class="fieldset-description">Publish recognition decisions to camera rules and your own systems.</p><div id="integration-fields" class="form-grid"></div><div class="integration-help" id="integration-help"></div></fieldset>
