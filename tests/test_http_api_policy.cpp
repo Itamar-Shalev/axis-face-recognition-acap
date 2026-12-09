@@ -317,6 +317,13 @@ void test_body_limits() {
     }
     input["CONTENT_LENGTH"] = "65536";
     require(verify(input, 200).length == 65536, "Ordinary POST body limit must be 64KiB");
+    input = post_request("person_upload");
+    input["CONTENT_LENGTH"] = "3145728";
+    require(verify(input, 200).length == 3145728, "Photo upload needs a bounded 3MiB JSON envelope");
+    input["CONTENT_LENGTH"] = "3145729";
+    verify(input, 413);
+    input["HTTP_X_FACELAB_CSRF"] = "";
+    verify(input, 403); // Authorization precedes even the oversized body check.
     input = post_request("gallery_import");
     input["CONTENT_LENGTH"] = "67108864";
     require(verify(input, 200).length == 67108864, "Gallery import must permit a 64MiB backup");

@@ -294,6 +294,14 @@ def run(executable: str) -> None:
             check(400, method="POST", query="op=settings")
             _, body = check(200, method="POST", query="op=settings", body=b" " * (64 * 1024))
             assert body == b'{"size":65536}'
+            for operation in ["person_upload", "person_reference_primary", "person_reference_delete", "group_save", "group_delete"]:
+                check(200, method="POST", query="op=" + operation, body=b"{}", replace=missing_metadata)
+                check(403, method="POST", query="op=" + operation, body=b"{}", replace={"HTTP_X_FACELAB_CSRF": None})
+                check(405, query="op=" + operation)
+            _, body = check(200, method="POST", query="op=person_upload", body=b" " * (128 * 1024))
+            assert body == b'{"size":131072}'
+            check(413, method="POST", query="op=person_upload", body=b"{}",
+                  replace={"CONTENT_LENGTH": str(3 * 1024 * 1024 + 1)})
             _, body = check(200, method="POST", query="op=gallery_import", body=b" " * (128 * 1024))
             assert body == b'{"size":131072}'
             check(413, method="POST", query="op=gallery_import", body=b"{}",

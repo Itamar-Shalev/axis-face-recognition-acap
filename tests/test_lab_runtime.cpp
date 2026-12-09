@@ -49,6 +49,11 @@ struct Fixture {
         std::string error;
         if (!events.start(error)) throw std::runtime_error(error);
         runtime = std::make_unique<LabRuntime>(directory.string(), events);
+        // These tests exercise storage and profile transactions. Capture
+        // policy stability/duplicates have separate deterministic coverage.
+        const auto response = runtime->handle({"POST", "settings", {},
+            Json{{"capture_confirm_frames", 1}, {"capture_duplicate_seconds", 0}}.dump()});
+        if (response.status != 200) throw std::runtime_error(response.body);
     }
     ~Fixture() {
         events.stop();
@@ -94,8 +99,8 @@ FaceSample sample(std::size_t index = 0, float x = .1F, float y = .1F) {
     FaceSample result;
     result.box = {x, y, x + .08F, y + .12F};
     result.detection_score = .98;
-    result.face_width = 102;
-    result.face_height = 86;
+    result.face_width = 120;
+    result.face_height = 120;
     result.eye_distance = 40;
     result.blur = 120;
     result.embedding = unit(index);
@@ -108,6 +113,7 @@ std::vector<face_lab::VisibleFace> publish(Fixture& fixture, std::vector<FaceSam
 }
 
 std::string capture(Fixture& fixture, FaceSample face = sample()) {
+    publish(fixture, {face});
     publish(fixture, {std::move(face)});
     const auto current = state(fixture);
     require(!current.at("captures").empty(), "A face capture must be stored");
@@ -217,6 +223,7 @@ void test_fifo_and_retention_independence() {
     // Many non-overlapping synthetic tracks stress the FIFO in one host frame.
     for (int i = 0; i < 60; ++i)
         samples.push_back(sample(0, .01F + (i % 10) * .095F, .01F + (i / 10) * .16F));
+    publish(fixture, samples);
     publish(fixture, std::move(samples));
     auto current = state(fixture);
     require(current.at("status").at("captures_count") == 50, "Capture count must be bounded by FIFO");
@@ -438,6 +445,228 @@ void test_failed_enrollment_commit_leaves_no_orphan_portraits() {
     require(state(fixture).at("people").empty(), "Failed enrollment commit must retain the old gallery");
     require(fs::is_empty(fixture.directory / "people"), "Failed enrollment must clean uncommitted portraits");
 }
+
+std::string base64(const std::string& input) {
+    const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (std::size_t i = 0; i < input.size(); i += 3) {
+        const auto a = static_cast<unsigned char>(input[i]);
+        const auto b = i + 1 < input.size() ? static_cast<unsigned char>(input[i + 1]) : 0U;
+        const auto c = i + 2 < input.size() ? static_cast<unsigned char>(input[i + 2]) : 0U;
+        out += alphabet[a >> 2]; out += alphabet[((a & 3U) << 4) | (b >> 4)];
+        out += i + 1 < input.size() ? alphabet[((b & 15U) << 2) | (c >> 6)] : '=';
+        out += i + 2 < input.size() ? alphabet[c & 63U] : '=';
+    }
+    return out;
+}
+
+void test_profile_upload_groups_and_roundtrip() {
+    auto legacy = legacy_gallery("Itamar");
+    legacy["people"][0]["templates"] = Json::array({unit(0), unit(1), unit(2)});
+    Fixture fixture(&legacy);
+    auto person = state(fixture).at("people")[0];
+    const auto id = person.at("id").get<std::string>();
+    require(person.at("references").size() == 3 && person.at("group_ids").empty(), "Legacy templates need editable reference IDs without fake images or groups");
+    for (const auto& ref : person.at("references"))
+        require(ref.at("has_image") == false && ref.at("image_url") == "" && ref.at("primary") == false,
+                "Legacy reference cards must state that an image is unavailable");
+    const auto legacy_ref = person.at("references")[0].at("id").get<std::string>();
+    fixture.reopen();
+    require(state(fixture).at("people")[0].at("references")[0].at("id") == legacy_ref,
+            "Migrated reference identifiers must survive restart");
+
+    const auto employees = post(fixture, "group_save", {{"name", "Employees"}}).at("group_id").get<std::string>();
+    const auto authorized = post(fixture, "group_save", {{"name", "Authorized"}}).at("group_id").get<std::string>();
+    post(fixture, "group_save", {{"name", "employees"}}, 400);
+    post(fixture, "group_save", {{"name", " Bad name"}}, 400);
+    post(fixture, "group_save", {{"name", "Bad\nname"}}, 400);
+    post(fixture, "group_save", {{"id", "not-an-id"}, {"name", "Missing"}}, 404);
+    post(fixture, "person_update", {{"id", id}, {"group_ids", Json::array({employees, authorized})}});
+    auto current = state(fixture);
+    require(current.at("groups").size() == 2 && current.at("groups")[0].at("member_count") == 1 &&
+            current.at("groups")[1].at("member_count") == 1, "A person may belong to multiple groups with accurate counts");
+    const auto before_invalid = current.at("people");
+    post(fixture, "person_update", {{"id", id}, {"name", "Should not commit"}, {"group_ids", Json::array({employees, employees})}}, 400);
+    post(fixture, "person_update", {{"id", id}, {"group_ids", Json::array({"g00000000000000000000000000000000"})}}, 400);
+    require(state(fixture).at("people") == before_invalid, "Invalid group edits must not partly rename a person");
+    post(fixture, "group_save", {{"id", employees}, {"name", "Staff"}});
+    require(state(fixture).at("groups")[0].at("name") == "Staff", "Group rename must retain membership");
+    post(fixture, "person_reference_primary", {{"person_id", id}, {"reference_id", legacy_ref}}, 400);
+
+    const auto upload_body = Json{{"person_id", id}, {"image_base64", base64(kJpeg)}};
+    post(fixture, "person_upload", upload_body, 503);
+    int calls = 0;
+    fixture.runtime->set_upload_processor([&](const std::string& bytes, const Json& options) {
+        ++calls;
+        require(bytes == kJpeg && options.contains("min_blur"), "Upload processor must receive decoded bytes and a settings snapshot");
+        require(fixture.runtime->settings() == options, "Upload inference must run outside the state mutex");
+        return sample(3);
+    });
+    const auto uploaded = post(fixture, "person_upload", upload_body);
+    const auto first_photo = uploaded.at("reference_id").get<std::string>();
+    person = uploaded.at("people")[0];
+    require(calls == 1 && person.at("templates") == 4 && person.at("references").size() == 4,
+            "Uploading a photo must add a real reference while preserving legacy templates");
+    require(person.at("references")[3].at("has_image") == true && person.at("references")[3].at("primary") == true,
+            "The uploaded image becomes the visible primary portrait");
+    require(person.at("group_ids").size() == 2 && !person.contains("embedding") && !person.contains("reference_images"),
+            "Upload responses must preserve membership and omit private vectors");
+    require(request(fixture, "GET", "reference", {}, {{"id", first_photo}}).body == kJpeg &&
+            request(fixture, "GET", "portrait", {}, {{"id", id}}).body == kJpeg,
+            "Both profile and individual reference images must be readable");
+
+    const std::string second_jpeg = std::string("\xff\xd8", 2) + "second-synthetic-portrait" + std::string("\xff\xd9", 2);
+    fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
+        auto value = sample(4); value.thumbnail = second_jpeg; return value;
+    });
+    const auto second_photo = post(fixture, "person_upload", upload_body).at("reference_id").get<std::string>();
+    require(request(fixture, "GET", "portrait", {}, {{"id", id}}).body == second_jpeg,
+            "A later upload must select its new portrait without replacing older templates");
+    post(fixture, "person_reference_primary", {{"person_id", id}, {"reference_id", first_photo}});
+    require(request(fixture, "GET", "portrait", {}, {{"id", id}}).body == kJpeg,
+            "Selecting a different primary photo must update the profile image");
+    post(fixture, "person_reference_delete", {{"person_id", id}, {"reference_id", legacy_ref}});
+    auto exported = json_response(request(fixture, "GET", "gallery_export"));
+    require(exported.at("gallery").at("people")[0].at("templates")[0] == Json(unit(1)),
+            "Removing a legacy reference must remove the corresponding embedding, not a neighboring photo");
+    require(exported.at("images").size() == 2 && exported.at("gallery").at("groups").size() == 2,
+            "Backup must include every portrait and named group");
+    const auto before_ref_count = state(fixture).at("people")[0].at("templates");
+    const auto backup_first_image = exported.at("gallery").at("people")[0].at("primary_reference_id").get<std::string>();
+    require(backup_first_image == first_photo, "Backup records the explicit primary selection");
+    Fixture restored;
+    post(restored, "gallery_import", {{"gallery", exported}});
+    current = state(restored);
+    require(current.at("groups")[0].at("member_count") == 1 && current.at("people")[0].at("group_ids").size() == 2,
+            "Restoring a backup must preserve group names and memberships");
+    require(current.at("people")[0].at("primary_reference_id") != first_photo &&
+            request(restored, "GET", "portrait", {}, {{"id", id}}).body == kJpeg,
+            "Import must remap primary references while preserving the selected photograph");
+    restored.reopen();
+    current = state(restored);
+    require(current.at("people")[0].at("templates") == before_ref_count && current.at("groups")[0].at("name") == "Staff",
+            "Uploaded references, group edits and photo selection must survive restart");
+    post(restored, "group_delete", {{"id", employees}});
+    current = state(restored);
+    require(current.at("groups").size() == 1 && current.at("people")[0].at("group_ids") == Json::array({authorized}),
+            "Deleting a group removes only that membership");
+    require(current.at("people")[0].at("templates") == before_ref_count &&
+            request(restored, "GET", "portrait", {}, {{"id", id}}).body == kJpeg,
+            "Deleting a group must preserve people, templates and photos");
+
+    post(fixture, "person_reference_delete", {{"person_id", id}, {"reference_id", first_photo}});
+    require(request(fixture, "GET", "reference", {}, {{"id", first_photo}}).status == 404 &&
+            !fs::exists(fixture.directory / "people" / (first_photo + ".jpg")),
+            "Deleting a reference must retire its private photo endpoint and file");
+    require(request(fixture, "GET", "portrait", {}, {{"id", id}}).body == second_jpeg,
+            "Removing the selected primary reference chooses a remaining photographed reference");
+    for (;;) {
+        person = state(fixture).at("people")[0];
+        if (person.at("templates") == 1) break;
+        post(fixture, "person_reference_delete", {{"person_id", id}, {"reference_id", person.at("references")[0].at("id")}});
+    }
+    post(fixture, "person_reference_delete", {{"person_id", id}, {"reference_id", second_photo}}, 422);
+    require(state(fixture).at("people")[0].at("templates") == 1, "The final reference is protected from accidental removal");
+}
+
+void test_profile_rejections_and_transactionality() {
+    const auto legacy = legacy_gallery("Private person");
+    Fixture fixture(&legacy);
+    const auto id = state(fixture).at("people")[0].at("id").get<std::string>();
+    const auto body = Json{{"person_id", id}, {"image_base64", base64(kJpeg)}};
+    const auto before = state(fixture).at("people");
+    unsigned calls = 0;
+    fixture.runtime->set_upload_processor([&](const std::string&, const Json&) { ++calls; return sample(); });
+    post(fixture, "person_upload", {{"person_id", id}, {"image_base64", "not-base64"}}, 400);
+    post(fixture, "person_upload", {{"person_id", id}, {"image_base64", base64("not a JPEG")}}, 400);
+    post(fixture, "person_upload", {{"person_id", id}, {"image_base64", base64(std::string(2 * 1024 * 1024 + 1, 'x'))}}, 400);
+    post(fixture, "person_upload", {{"person_id", "../../private"}, {"image_base64", base64(kJpeg)}}, 404);
+    require(calls == 0, "Bad upload requests must be rejected before image inference");
+    for (const auto& reason : {"no_face", "multiple_faces", "image_blurred", "face_clipped", "invalid_landmarks"}) {
+        fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
+            auto value = sample(); value.quality_reasons.push_back(reason); return value;
+        });
+        const auto failure = post(fixture, "person_upload", body, 422);
+        require(failure.at("error") == "photo_quality", "Quality failures must use the actionable photo error");
+    }
+    for (int variant = 0; variant < 6; ++variant) {
+        fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
+            auto value = sample();
+            if (variant == 0) value.blur = std::numeric_limits<double>::quiet_NaN();
+            if (variant == 1) value.detection_score = .85;
+            if (variant == 2) value.eye_distance = 20;
+            if (variant == 3) value.face_height = 50;
+            if (variant == 4) value.embedding.clear();
+            if (variant == 5) value.thumbnail = "invalid JPEG";
+            return value;
+        });
+        post(fixture, "person_upload", body, 422);
+    }
+    fixture.runtime->set_upload_processor([](const std::string&, const Json&) -> FaceSample { throw std::invalid_argument("not an image"); });
+    post(fixture, "person_upload", body, 422);
+    require(state(fixture).at("people") == before && fs::is_empty(fixture.directory / "people"),
+            "Rejected uploads must not change people or leave any persisted photographs");
+
+    fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
+        post(fixture, "person_update", {{"id", id}, {"name", "Edited during upload"}});
+        return sample();
+    });
+    const auto changed = post(fixture, "person_upload", body, 409);
+    require(changed.at("error") == "gallery_changed" && state(fixture).at("people")[0].at("templates") == 1,
+            "An upload cannot overwrite a gallery changed while inference runs");
+    fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
+        post(fixture, "settings", {{"min_blur", 100}});
+        return sample();
+    });
+    require(post(fixture, "person_upload", body, 409).at("error") == "settings_changed",
+            "Uploads must not commit decisions made under outdated quality settings");
+    fixture.runtime->set_upload_processor([](const std::string&, const Json&) { return sample(); });
+    fs::remove(fixture.directory / "gallery.json");
+    fs::create_directory(fixture.directory / "gallery.json");
+    post(fixture, "person_upload", body, 500);
+    require(state(fixture).at("people")[0].at("templates") == 1 && fs::is_empty(fixture.directory / "people"),
+            "A failed profile commit must retain the old gallery and remove its staged photo");
+}
+
+void test_legacy_reference_suffix_migration() {
+    auto gallery = legacy_gallery("Older GUI person");
+    auto& person = gallery["people"][0];
+    person["templates"] = Json::array({unit(0), unit(1), unit(2)});
+    const std::string photo = "r12345678901234567890123456789012";
+    person["reference_images"] = Json::array({photo});
+    Fixture fixture(&gallery);
+    { std::ofstream output(fixture.directory / "people" / (photo + ".jpg"), std::ios::binary); output << kJpeg; }
+    auto current = state(fixture).at("people")[0];
+    require(current.at("references")[0].at("has_image") == false &&
+            current.at("references")[1].at("has_image") == false &&
+            current.at("references")[2].at("has_image") == true,
+            "Older GUI portraits must map to their corresponding suffix templates");
+    post(fixture, "person_reference_delete", {{"person_id", current.at("id")}, {"reference_id", photo}});
+    auto backup = json_response(request(fixture, "GET", "gallery_export"));
+    require(backup.at("gallery").at("people")[0].at("templates") == Json::array({unit(0), unit(1)}),
+            "Deleting an older photo reference removes the mapped biometric template only");
+    require(backup.at("images").empty(), "Migrated deleted references must not leave orphan images");
+    const auto preserved = state(fixture).at("people");
+    auto invalid_backup = backup;
+    invalid_backup["gallery"]["people"][0]["references"].erase(0);
+    post(fixture, "gallery_import", {{"gallery", invalid_backup}}, 400);
+    invalid_backup = backup;
+    invalid_backup["gallery"]["people"][0]["references"][1]["id"] = invalid_backup["gallery"]["people"][0]["references"][0]["id"];
+    post(fixture, "gallery_import", {{"gallery", invalid_backup}}, 400);
+    invalid_backup = backup;
+    invalid_backup["gallery"]["people"][0]["group_ids"] = Json::array({"g12345678901234567890123456789012"});
+    post(fixture, "gallery_import", {{"gallery", invalid_backup}}, 400);
+    invalid_backup = backup;
+    for (int i = 0; i < 51; ++i) {
+        const auto digits = std::to_string(i);
+        invalid_backup["gallery"]["groups"].push_back({{"id", "g" + std::string(32 - digits.size(), '0') + digits},
+            {"name", "Group " + digits}});
+    }
+    post(fixture, "gallery_import", {{"gallery", invalid_backup}}, 400);
+    require(state(fixture).at("people") == preserved, "Invalid profile metadata imports must not change the active gallery");
+    backup["gallery"]["people"][0]["references"][0]["image_id"] = "../../secret";
+    post(fixture, "gallery_import", {{"gallery", backup}}, 400);
+}
 }  // namespace
 
 int main() {
@@ -449,6 +678,9 @@ int main() {
         test_performance_settings_and_measurements();
         test_bad_ids_files_and_frame_sequences();
         test_failed_enrollment_commit_leaves_no_orphan_portraits();
+        test_profile_upload_groups_and_roundtrip();
+        test_profile_rejections_and_transactionality();
+        test_legacy_reference_suffix_migration();
         std::cout << "Passed " << checks << " runtime integration checks\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
