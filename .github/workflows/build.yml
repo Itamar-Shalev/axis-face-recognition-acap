@@ -38,6 +38,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfcgi-dev libcurl4-openssl-dev
       - name: Check browser JavaScript syntax
         run: node --check app/html/app.js
+      - name: Check native preview lifecycle and MJPEG framing
+        run: node --test tests/test_live_preview.cjs
       - name: Install enrollment dependencies for interoperability checks
         run: |
           python3 -m venv .venv-ci
@@ -48,6 +50,7 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_performance_utils.cpp -o /tmp/test_performance_utils
           g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/lab_runtime.cpp tests/event_dispatch_stub.cpp tests/test_lab_runtime.cpp -o /tmp/test_lab_runtime
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_http_api_policy.cpp -lfcgi -o /tmp/test_http_api_policy
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp app/http_api.cpp tests/http_api_fixture.cpp -lfcgi -o /tmp/http_api_fixture
@@ -55,6 +58,7 @@ jobs:
         run: |
           /tmp/test_detection_utils
           /tmp/test_identity_decision
+          /tmp/test_performance_utils
           /tmp/test_lab_runtime
           /tmp/test_http_api_policy
           python3 tests/test_http_api_transport.py /tmp/http_api_fixture
@@ -100,6 +104,16 @@ jobs:
           fi
       - name: Build package
         run: python3 scripts/build.py --jobs 2
+      - name: Cross-compile the separate ARTPEC-9 diagnostic probe
+        run: |
+          docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
+            --mount type=bind,source="$PWD",target=/work \
+            axisecp/acap-native-sdk:13.0.0-aarch64-ubuntu26.04 -lc '
+              . /opt/axis/acapsdk/environment-setup*
+              $CC -std=c11 -O2 -Wall -Wextra -Werror /work/tools/larod_probe.c \
+                $(pkg-config --cflags --libs larod) -o /work/dist/larod_probe_aarch64
+            '
+          sha256sum dist/larod_probe_aarch64 > dist/larod_probe_SHA256SUMS
       - name: Upload development package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -108,5 +122,15 @@ jobs:
             dist/*.eap
             dist/*_LICENSE.txt
             dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload separate diagnostic probe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artpec9-larod-diagnostic-probe
+          path: |
+            dist/larod_probe_aarch64
+            dist/larod_probe_SHA256SUMS
+            docs/ARTPEC9_ACCELERATION.md
           if-no-files-found: error
           retention-days: 14
