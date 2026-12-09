@@ -183,8 +183,13 @@ Build inside the SDK after sourcing its environment:
 
 ```bash
 $CC -std=c11 -O2 -Wall -Wextra -Werror \
-  tools/larod_probe.c $(pkg-config --cflags --libs larod) -o larod_probe
+  tools/larod_probe.c $LDFLAGS \
+  $(pkg-config --cflags --libs liblarod) -o larod_probe
 ```
+
+The SDK pkg-config package is named `liblarod`, as in the official
+[vdo-larod Makefile](https://github.com/AxisCommunications/acap-native-sdk-examples/blob/main/vdo-larod/app/Makefile).
+Keep the SDK's `LDFLAGS` when linking the target binary.
 
 The source was syntax-checked against AXIS's published Larod 3.6.81 header. The
 SDK build is the target linkage check; this host check is not a camera run. API
