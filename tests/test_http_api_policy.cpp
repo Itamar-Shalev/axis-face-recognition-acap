@@ -96,7 +96,7 @@ void test_origin_and_csrf() {
     input.erase("HTTP_ORIGIN");
     input.erase("HTTP_SEC_FETCH_SITE");
     verify(input, 200);  // Authenticated non-browser API clients are permitted.
-    for (const std::string origin : {"https://other.example", "null", "http://10.0.0.23",
+    for (const std::string origin : {"https://other.example", "null",
              "https://10.0.0.23:444", "https://10.0.0.23/", "https://x@10.0.0.23",
              "https://10.0.0.23?query", "https://10.0.0.23#fragment", "https://10.0.0.23:0",
              "https://10.0.0.23:65536", "https://[abc]", "https://10.0.0.23\r\n"}) {
@@ -104,6 +104,12 @@ void test_origin_and_csrf() {
         input["HTTP_ORIGIN"] = origin;
         verify(input, 403);
     }
+    // Cross-scheme browser requests cannot carry Sec-Fetch-Site:same-origin.
+    // Without that browser signal the server must still compare the scheme.
+    input = post_request();
+    input["HTTP_ORIGIN"] = "http://10.0.0.23";
+    input.erase("HTTP_SEC_FETCH_SITE");
+    verify(input, 403);
     for (const std::string site : {"same-site", "cross-site", "unknown"}) {
         input = post_request();
         input["HTTP_SEC_FETCH_SITE"] = site;
@@ -131,6 +137,98 @@ void test_origin_and_csrf() {
     input = post_request();
     input.erase("HTTP_X_FACELAB_REQUEST");
     verify(input, 403);
+}
+
+void test_fastcgi_scheme_metadata() {
+    // Reproduce an HTTPS GUI posting through a FastCGI hop that only describes
+    // its internal HTTP connection, or supplies no scheme metadata at all.
+    for (const std::string operation : {"settings", "enroll"}) {
+        auto input = post_request(operation);
+        input.erase("HTTPS");
+        input["REQUEST_SCHEME"] = "http";
+        input["SERVER_PORT"] = "80";
+        verify(input, 200);
+        input.erase("REQUEST_SCHEME");
+        input.erase("SERVER_PORT");
+        verify(input, 200);
+
+        // A missing or user-navigation Fetch Metadata header cannot override
+        // absent/contradictory scheme metadata. Forwarded headers do not help.
+        input.erase("HTTP_SEC_FETCH_SITE");
+        verify(input, 403);
+        input["REQUEST_SCHEME"] = "http";
+        input["SERVER_PORT"] = "80";
+        input["HTTP_X_FORWARDED_PROTO"] = "https";
+        input["HTTP_FORWARDED"] = "proto=https;host=10.0.0.23";
+        verify(input, 403);
+        input["HTTP_SEC_FETCH_SITE"] = "none";
+        verify(input, 403);
+
+        // A real cross-origin request remains denied even when the camera's
+        // Host header equals Origin or its backend scheme is unavailable.
+        for (const std::string site : {"same-site", "cross-site"}) {
+            input["HTTP_SEC_FETCH_SITE"] = site;
+            verify(input, 403);
+            input.erase("HTTP_ORIGIN");
+            verify(input, 403);
+            input["HTTP_ORIGIN"] = "https://10.0.0.23";
+        }
+    }
+
+    auto input = post_request();
+    input.erase("HTTPS");
+    input["SERVER_PORT"] = "80";
+    input["HTTP_HOST"] = "camera.local:8443";
+    input["HTTP_ORIGIN"] = "https://CAMERA.local:8443";
+    verify(input, 200);
+    input["HTTP_ORIGIN"] = "https://camera.local";
+    verify(input, 403);
+    input["HTTP_HOST"] = "[2001:db8::23]:8443";
+    input["HTTP_ORIGIN"] = "https://[2001:0db8:0:0:0:0:0:23]:8443";
+    verify(input, 200);
+    input["HTTP_ORIGIN"] = "https://[2001:db8::23]:9443";
+    verify(input, 403);
+    input["HTTP_ORIGIN"] = "https://[2001:db8::24]:8443";
+    verify(input, 403);
+
+    input = post_request();
+    input.erase("HTTPS");
+    input.erase("SERVER_PORT");
+    input.erase("HTTP_HOST");
+    input["SERVER_NAME"] = "10.0.0.23";
+    verify(input, 200);
+    input["SERVER_NAME"] = "internal.example";
+    verify(input, 403);
+    input.erase("SERVER_NAME");
+    input["HTTP_X_FORWARDED_HOST"] = "10.0.0.23";
+    verify(input, 403);
+    input["HTTP_HOST"] = "other.example";
+    verify(input, 403);
+    input["HTTP_HOST"] = "10.0.0.23";
+    input["HTTP_ORIGIN"] = "null";
+    verify(input, 403);
+    input["HTTP_ORIGIN"] = "https://10.0.0.23/extra";
+    verify(input, 403);
+    input["HTTP_ORIGIN"] = "https://10.0.0.23";
+    input.erase("HTTP_X_FACELAB_REQUEST");
+    verify(input, 403);
+    input["HTTP_X_FACELAB_REQUEST"] = "1";
+    input["CONTENT_TYPE"] = "text/plain";
+    verify(input, 415);
+
+    // Legacy/API clients still work with explicit, matching server metadata.
+    input = post_request();
+    input.erase("HTTP_SEC_FETCH_SITE");
+    verify(input, 200);
+    input.erase("HTTPS");
+    input["SERVER_PORT"] = "8443";
+    input["REQUEST_SCHEME"] = "https";
+    input["HTTP_HOST"] = "camera.local:8443";
+    input["HTTP_ORIGIN"] = "https://camera.local:8443";
+    verify(input, 200);
+    input["REQUEST_SCHEME"] = "http";
+    input["HTTP_ORIGIN"] = "http://camera.local:8443";
+    verify(input, 200);
 }
 
 void test_body_limits() {
@@ -188,6 +286,7 @@ int main() {
     try {
         test_queries_and_methods();
         test_origin_and_csrf();
+        test_fastcgi_scheme_metadata();
         test_body_limits();
         test_response_headers();
         std::cout << "Passed " << checks << " HTTP request policy checks\n";

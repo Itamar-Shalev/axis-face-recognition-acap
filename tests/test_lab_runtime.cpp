@@ -323,6 +323,73 @@ void test_settings_atomicity_and_private_data() {
     require(fixture.events.snapshot().webhook.enabled, "Disk failure must restore prior dispatcher configuration");
 }
 
+void test_performance_settings_and_measurements() {
+    Fixture fixture;
+    auto configured = fixture.runtime->settings();
+    require(configured.at("analysis_fps") == 15 && configured.at("cpu_threads") == 4 &&
+            configured.at("detector_width") == 640 && configured.at("max_identity_faces") == 5,
+            "New installs must use the bounded performance defaults");
+    // An old private settings file must merge into new defaults without losing
+    // the user's recognition thresholds or requiring gallery migration.
+    {
+        std::ofstream saved(fixture.directory / "settings.json");
+        saved << Json{{"match_threshold", .61}, {"retention_days", 42}}.dump();
+    }
+    fixture.reopen();
+    configured = fixture.runtime->settings();
+    require(configured.at("match_threshold") == .61 && configured.at("retention_days") == 42 &&
+            configured.at("analysis_fps") == 15 && configured.at("cpu_threads") == 4,
+            "Pre-performance settings must load with new defaults and preserve existing values");
+
+    for (const auto& bad : std::vector<Json>{
+        {{"analysis_fps", 0}}, {{"analysis_fps", 16}}, {{"analysis_fps", 2.5}}, {{"analysis_fps", "15"}},
+        {{"cpu_threads", 0}}, {{"cpu_threads", 5}}, {{"cpu_threads", 1.5}},
+        {{"detector_width", 400}}, {{"detector_width", 639}}, {{"detector_width", 480.5}},
+        {{"max_identity_faces", 0}}, {{"max_identity_faces", 21}}, {{"max_identity_faces", 1.5}}}) {
+        auto patch = bad;
+        patch["match_threshold"] = .72;
+        post(fixture, "settings", patch, 400);
+        require(fixture.runtime->settings() == configured, "An invalid performance field must reject the entire settings patch");
+    }
+    post(fixture, "settings", {{"analysis_fps", 1}, {"cpu_threads", 1}, {"detector_width", 320}, {"max_identity_faces", 1}});
+    require(fixture.runtime->settings().at("analysis_fps") == 1 &&
+            fixture.runtime->settings().at("detector_width") == 320, "Lower supported bounds must be live immediately");
+    post(fixture, "settings", {{"analysis_fps", 15}, {"cpu_threads", 4}, {"detector_width", 480}, {"max_identity_faces", 20}});
+    fixture.reopen();
+    configured = fixture.runtime->settings();
+    require(configured.at("analysis_fps") == 15 && configured.at("cpu_threads") == 4 &&
+            configured.at("detector_width") == 480 && configured.at("max_identity_faces") == 20,
+            "Performance settings must survive an application restart");
+
+    face_lab::PerformanceSample measurement;
+    measurement.requested_fps = 15;
+    measurement.cpu_threads = 2;
+    measurement.detector_width = 480;
+    measurement.detector_ms = 75.5;
+    measurement.recognition_ms = 120.25;
+    measurement.preview_ms = 3.25;
+    measurement.total_ms = 205.0;
+    measurement.skipped_capture_frames = 19;
+    publish(fixture, {});
+    fixture.runtime->record_performance(measurement);
+    const auto current = state(fixture);
+    const auto measured = current.at("status").at("performance");
+    require(current.at("camera").at("cpu_threads_available").get<unsigned>() >= 1 &&
+            current.at("camera").at("cpu_threads_available").get<unsigned>() <= 4,
+            "Available CPU threads must expose the hardware-aware safety bound");
+    require(measured.at("requested_fps") == 15 && measured.at("cpu_threads") == 2 && measured.at("detector_width") == 480,
+            "Status must report actual selected workers and input size independently from requested settings");
+    require(measured.at("detector_ms") == 75.5 && measured.at("recognition_ms") == 120.25 &&
+            measured.at("preview_ms") == 3.25 && measured.at("total_ms") == 205.0 &&
+            current.at("status").at("inference_ms") == 205.0,
+            "Stage measurements and total processing time must reach the GUI without invented throughput");
+    require(measured.at("skipped_capture_frames") == 19 && measured.at("dlpu_active") == false,
+            "CPU status must report frame replacement count and explicitly inactive DLPU");
+    post(fixture, "settings", {{"analysis_fps", 10}, {"cpu_threads", 1}});
+    require(state(fixture).at("status").at("performance") == measured,
+            "Saving settings cannot fabricate a new completed measurement");
+}
+
 void test_bad_ids_files_and_frame_sequences() {
     Fixture fixture;
     auto response = request(fixture, "GET", "capture", {}, {{"id", "../../settings.json"}});
@@ -379,6 +446,7 @@ int main() {
         test_fifo_and_retention_independence();
         test_legacy_migration_and_temporal_quality();
         test_settings_atomicity_and_private_data();
+        test_performance_settings_and_measurements();
         test_bad_ids_files_and_frame_sequences();
         test_failed_enrollment_commit_leaves_no_orphan_portraits();
         std::cout << "Passed " << checks << " runtime integration checks\n";

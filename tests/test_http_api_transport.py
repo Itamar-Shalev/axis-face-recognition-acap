@@ -189,7 +189,17 @@ def run(executable: str) -> None:
                                        "HTTP_ORIGIN": "https://CAMERA.local:8443"})
             check(200, **post, replace={"HTTP_HOST": "[2001:db8::23]",
                                        "HTTP_ORIGIN": "https://[2001:db8::23]"})
-            for origin in ["https://other.example", "null", "http://10.0.0.23",
+            # FastCGI metadata may describe an internal HTTP hop even though
+            # the browser accesses the application through HTTPS.
+            internal_http = {"HTTPS": None, "REQUEST_SCHEME": "http", "SERVER_PORT": "80"}
+            check(200, **post, replace=internal_http)
+            check(200, method="POST", query="op=enroll", body=b"{}", replace=internal_http)
+            check(200, **post, replace={"HTTPS": None, "SERVER_PORT": None})
+            check(403, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": None})
+            check(403, **post, replace={**internal_http, "HTTP_SEC_FETCH_SITE": "none"})
+            check(403, **post, replace={"HTTP_ORIGIN": "http://10.0.0.23",
+                                       "HTTP_SEC_FETCH_SITE": None})
+            for origin in ["https://other.example", "null",
                            "https://10.0.0.23:444", "https://10.0.0.23/", "https://x@10.0.0.23"]:
                 check(403, **post, replace={"HTTP_ORIGIN": origin})
             for fetch_site in ["cross-site", "same-site", "unexpected"]:
