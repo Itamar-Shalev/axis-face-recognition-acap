@@ -23,6 +23,19 @@ The UI and inference run on the camera. No internet connection or external web
 assets are needed for the interface. An external endpoint is contacted only if
 you explicitly configure and enable an integration.
 
+### Saving after an upgrade to 0.2.3
+
+Refresh the application with **Ctrl+F5** after upgrading. Each save now obtains a
+short in-memory write session from the same authenticated camera API before
+submitting the change. This supports cameras that omit or rewrite the external
+origin metadata in their FastCGI handoff. No separate setting or credentials are
+needed. Check both enrollment and settings persistence on the actual device.
+
+If a save times out, check whether it took effect before submitting it again;
+the interface deliberately does not repeat uncertain writes. If the page asks
+to refresh its write session, reload it and try once more. A repeated failure
+should be accompanied by the fresh `API request rejected` App log entry.
+
 ## Smooth video and analyzed frames
 
 Version 0.2.2 opens a native H.264 stream from the camera's authenticated

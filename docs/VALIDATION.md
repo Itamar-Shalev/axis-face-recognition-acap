@@ -1,4 +1,62 @@
-# Version 0.2.2 — writes, video and performance — 2026-12-09
+# Version 0.2.3 — write-session compatibility — 2026-12-10
+
+## Hardware report and reproduced failure modes
+
+The user confirmed 0.2.2 is installed and supplied a new enrollment screenshot
+showing `Cross-origin requests are not allowed`. Thus the 0.2.2 on-camera save
+acceptance test failed. No raw FastCGI environment or rejection reason was
+provided; the screenshot does not establish which header was missing/rewritten.
+
+The 0.2.2 policy still rejects writes when Fetch Metadata is missing and the
+FastCGI scheme is internal HTTP/unknown, or when Host/SERVER_NAME describes an
+internal endpoint. Both cases are now reproducible regression inputs. A browser
+certificate warning alone does not prove Fetch Metadata is absent.
+
+## Change and security boundary
+
+Before each mutation the GUI reads authenticated `GET api.cgi?op=session` and
+submits its 256-bit OS-random runtime token in `X-FaceLab-CSRF`. The API requires
+this token for every POST before reading its body or calling the handler. The
+token rotates on API restart; session reads do not rotate it or disrupt other
+tabs. It is never persisted, logged, placed in URLs or exported.
+
+Apache's existing administrator access rule still authenticates the route. Its
+JSON response is non-cacheable and non-executable, uses same-origin resource
+policy, and grants no CORS access. Browser SOP prevents a different origin from
+reading the capability. Explicit cross-site/same-site Fetch Metadata, null or
+malformed Origin, non-JSON bodies, missing custom markers and missing/wrong
+tokens remain rejected. No Forwarded/X-Forwarded metadata is trusted. A valid
+token provides the independent proof needed to tolerate backend Host/scheme
+ambiguity. Other read-only operations retain their existing origin checks.
+
+The frontend fetches a fresh token for each mutation and applies one bounded
+deadline to bootstrap and POST. It does not automatically repeat a failed write,
+because a lost response may follow an already committed mutation.
+
+Reference: [OWASP CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+describes tokens returned in JSON and sent through custom request headers, and
+the compatibility limits of relying on intermediary-forwarded request metadata.
+
+## Validation and device acceptance
+
+- Local policy suite: 280 checks passed.
+- Frontend: 10 write-session and 10 existing preview tests passed.
+- Native fixture compiles with warnings treated as errors. Local Unix-socket
+  listeners are unavailable, so the full transport suite runs in GitHub CI.
+- Transport cases include settings/enroll through missing/rewritten metadata,
+  unchanged mutation counts after rejection, tokens from other runtimes,
+  rotation on the same API object's restart, and existing socket lifecycle cases.
+- See the final Actions run and package verification report for actual SDK and
+  transport results. No camera-side save success is claimed from host tests.
+
+Upgrade over 0.2.2, refresh with Ctrl+F5, register an eligible capture, save a
+changed setting, reload and confirm both persist. If a request is still rejected,
+capture the new fixed `API request rejected` reason without credentials or tokens.
+Video, inference, gallery format and retention policy remain as in 0.2.2.
+
+---
+
+# Historical version 0.2.2 — writes, video and performance — 2026-12-09
 
 ## Observed problem and scope
 
