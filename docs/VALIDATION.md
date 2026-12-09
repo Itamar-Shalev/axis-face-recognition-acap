@@ -1,4 +1,39 @@
-# Version 0.2 validation — 2026-12-09
+# Version 0.2.1 startup fix — 2026-12-09
+
+User-provided Q1728 / AXIS OS 13.0.114 screenshots confirm that version 0.2.0
+installed and its static GUI opened, but the process repeatedly exited with
+`The FastCGI socket path is not an application-owned socket`. API requests
+returned HTTP 503. This is a failed hardware acceptance test, not a functioning
+on-camera GUI result.
+
+The error was emitted by our pre-bind `lstat`/UID guard. It establishes that a
+preexisting endpoint was rejected; it does not identify the entry's type or UID.
+The [official AXIS example](https://github.com/AxisCommunications/acap-native-sdk-examples/blob/main/web-server/http-requests-using-fastcgi/app/fastcgi_example.c)
+opens the platform-supplied `FCGI_SOCKET_NAME` directly. Upstream libfcgi replaces
+that pathname before binding a new Unix socket.
+
+Version 0.2.1 permits a stale socket regardless of its old UID, a zero-length
+placeholder and a symlink without following its target. It verifies the newly
+created socket, keeps camera-admin authentication and request-origin checks,
+and only unlinks its own recorded device/inode during cleanup. Nonempty data
+files, directories and special files are still protected.
+
+New transport cases cover these startup forms, forced termination/restart,
+another UID's stale socket, preservation of symlink targets and replacement
+inodes, plus the existing partial-request/shutdown cases. The foreign-UID test
+reports a skip explicitly if passwordless sudo is unavailable on a host.
+
+Build/CI results and the exact package checksum are recorded after verification.
+Installation and API startup of 0.2.1 on the actual Q1728 remain pending.
+
+Upgrade over 0.2.0 rather than uninstalling. Look for `FastCGI API ready` and
+`Face Recognition Lab 0.2.1` in fresh App log entries, then verify live frames and
+the existing gallery. Restarting the camera or changing recognition thresholds
+does not fix the 0.2.0 startup guard.
+
+---
+
+# Historical version 0.2.0 validation — 2026-12-09
 
 Implemented source: camera GUI, full-source alignment, quality gates, on-camera enrollment, private reference photos, FIFO, backups, AXIS events, webhooks and camera-managed MQTT.
 
@@ -7,7 +42,7 @@ Implemented source: camera GUI, full-source alignment, quality gates, on-camera 
 - FastCGI request policy: 134 checks passed. All 53 real FastCGI Unix-socket transport checks passed in CI, including stalled body, pre-header, partial-parameter and persistent-connection shutdown.
 - Browser tests with synthetic API fixtures passed live frame sequencing, enrollment, settings, backup import/export, responsive layout, errors, safe name rendering and keyboard interaction.
 - Native SDK package build: passed in both the PR compilation check and the vendor-specific manual package build. The actual SDK 13 headers and aarch64 libraries compiled and linked the full app, including AXIS Event, curl and FastCGI.
-- Q1728 version 0.2 installation, on-camera GUI, native events, MQTT receiver and sustained performance: **not yet tested**.
+- Q1728 version 0.2.0 installation and static GUI: observed; **API startup failed on the camera**, as documented above. Native events, MQTT receiver and sustained performance remain unverified.
 - Biometric error rates, liveness and DLPU acceleration: **not validated / not implemented**.
 
 The device acceptance steps are in [GUI_GUIDE.md](GUI_GUIDE.md). Do not reuse the older 0.1 detection benchmark as a 0.2 performance claim.
