@@ -4,6 +4,8 @@
 #include "detection_utils.hpp"
 #include "recognition.hpp"
 #include "lab_runtime.hpp"
+#include "face_quality.hpp"
+#include "photo_enrollment.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/dnn.hpp>
@@ -29,6 +31,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -263,70 +266,9 @@ void help() {
         "SIGHUP reloads the gallery. SIGTERM/SIGINT clear the overlay and stop.\n";
 }
 
-std::string jpeg_bytes(const cv::Mat& bgr, int quality = 80) {
-    std::vector<unsigned char> output;
-    if (!cv::imencode(".jpg", bgr, output, {cv::IMWRITE_JPEG_QUALITY, quality}))
-        throw std::runtime_error("JPEG encoding failed");
-    return std::string(reinterpret_cast<const char*>(output.data()), output.size());
-}
-
-face_lab::FaceSample measure_face(const cv::Mat& source, const cv::Mat& row,
-                                  const facelab::NormalizedBox& box,
-                                  const face_lab::Json& settings) {
-    const auto* p = row.ptr<float>();
-    face_lab::FaceSample sample;
-    sample.box = box;
-    sample.detection_score = p[14];
-    sample.face_width = (box.right - box.left) * source.cols;
-    sample.face_height = (box.bottom - box.top) * source.rows;
-    sample.eye_distance = std::hypot(p[4] - p[6], p[5] - p[7]);
-    const cv::Rect bounds(0, 0, source.cols, source.rows);
-    const int crop_left = static_cast<int>(std::floor(p[0]));
-    const int crop_top = static_cast<int>(std::floor(p[1]));
-    const auto crop = cv::Rect(crop_left, crop_top,
-        static_cast<int>(std::ceil(p[0] + p[2])) - crop_left,
-        static_cast<int>(std::ceil(p[1] + p[3])) - crop_top) & bounds;
-    if (crop.width < 2 || crop.height < 2) {
-        sample.quality_reasons.push_back("invalid_crop");
-        return sample;
-    }
-    cv::Mat gray, normalized, laplacian;
-    cv::cvtColor(source(crop), gray, cv::COLOR_BGR2GRAY);
-    cv::resize(gray, normalized, cv::Size(128, 128), 0, 0, cv::INTER_AREA);
-    cv::Laplacian(normalized, laplacian, CV_64F);
-    cv::Scalar mean, deviation;
-    cv::meanStdDev(laplacian, mean, deviation);
-    sample.blur = deviation[0] * deviation[0];
-    if (std::min(sample.face_width, sample.face_height) < settings.at("min_face_pixels").get<int>())
-        sample.quality_reasons.push_back("face_too_small");
-    if (sample.eye_distance < settings.at("min_eye_distance").get<int>())
-        sample.quality_reasons.push_back("eyes_too_close");
-    if (sample.blur < settings.at("min_blur").get<int>())
-        sample.quality_reasons.push_back("image_blurred");
-    if (p[0] < 0 || p[1] < 0 || p[0] + p[2] > source.cols || p[1] + p[3] > source.rows)
-        sample.quality_reasons.push_back("face_clipped");
-    for (int point = 4; point < 14; point += 2) {
-        if (p[point] < 0 || p[point] >= source.cols || p[point + 1] < 0 || p[point + 1] >= source.rows) {
-            sample.quality_reasons.push_back("landmarks_clipped");
-            break;
-        }
-    }
-    // Reject degenerate alignment rather than registering corrupted templates.
-    if (sample.eye_distance > p[2] * .95 || p[2] <= 0 || p[3] <= 0)
-        sample.quality_reasons.push_back("invalid_landmarks");
-    const double factor = std::min(1.0, 240.0 / std::max(crop.width, crop.height));
-    cv::Mat thumbnail;
-    cv::resize(source(crop), thumbnail,
-        cv::Size(std::max(1, static_cast<int>(crop.width * factor)), std::max(1, static_cast<int>(crop.height * factor))),
-        0, 0, cv::INTER_AREA);
-    sample.thumbnail = jpeg_bytes(thumbnail, 82);
-    if (sample.thumbnail.size() > 32768) sample.thumbnail = jpeg_bytes(thumbnail, 55);
-    if (sample.thumbnail.size() > 32768) sample.thumbnail.clear();
-    return sample;
-}
-
 int run(const facelab::Config& config) {
     install_signal_handlers();
+    std::mutex inference_mutex;
     face_lab::EventDispatcher events;
     const std::filesystem::path gallery_path(config.gallery);
     if (gallery_path.filename() != "gallery.json")
@@ -341,8 +283,6 @@ int run(const facelab::Config& config) {
         throw std::runtime_error("Invalid stored event configuration: " + startup_error);
     if (!events.start(startup_error))
         throw std::runtime_error("Cannot start event dispatcher: " + startup_error);
-    face_lab::HttpApi api([&runtime](const face_lab::HttpRequest& request) { return runtime.handle(request); });
-    if (!api.start(startup_error)) throw std::runtime_error("Cannot start application API: " + startup_error);
 
     const auto detector = cv::FaceDetectorYN::create(
         config.model, "", cv::Size(640, 360), config.score, config.nms, config.top_k,
@@ -350,6 +290,17 @@ int run(const facelab::Config& config) {
     if (detector.empty()) throw std::runtime_error("Cannot create YuNet face detector");
     std::unique_ptr<facelab::FaceGallery> recognizer;
     if (config.recognition) recognizer = std::make_unique<facelab::FaceGallery>(config.recognition_model, "");
+    if (config.recognition) {
+        runtime.set_upload_processor([&inference_mutex, detector_path = config.model,
+                                      recognition_path = config.recognition_model](const std::string& jpeg, const face_lab::Json& options) {
+            // Native video remains independent. Upload inference temporarily
+            // shares the analysis CPU budget and never runs under runtime lock.
+            std::lock_guard<std::mutex> lock(inference_mutex);
+            return face_lab::enroll_uploaded_photo(jpeg, options, detector_path, recognition_path);
+        });
+    }
+    face_lab::HttpApi api([&runtime](const face_lab::HttpRequest& request) { return runtime.handle(request); });
+    if (!api.start(startup_error)) throw std::runtime_error("Cannot start application API: " + startup_error);
     if (!running) return EXIT_SUCCESS;
 
     Error error;
@@ -389,7 +340,7 @@ int run(const facelab::Config& config) {
     StopStream stop{stream.get()};
     // Destruction joins this producer before StopStream stops/frees VDO.
     CaptureProducer capture(stream.get(), fd, width, height, pitch, initial_fps);
-    syslog(LOG_INFO, "Face Recognition Lab 0.2.3: RGB %ux%u pitch=%u, detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
+    syslog(LOG_INFO, "Face Recognition Lab 0.2.4: RGB %ux%u pitch=%u, detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
         width, height, pitch, detector_size.width, detector_size.height, cpu_threads, initial_fps);
     auto last_frame = Clock::now();
     auto last_report = last_frame;
@@ -414,6 +365,7 @@ int run(const facelab::Config& config) {
         if (!running) break;
         if (!frame) continue;
         const auto begin = Clock::now();
+        std::unique_lock<std::mutex> inference_lock(inference_mutex);
         const int requested_threads = static_cast<int>(face_lab::effective_cpu_threads(options.at("cpu_threads").get<unsigned>()));
         if (requested_threads != configured_threads) {
             cv::setNumThreads(requested_threads);
@@ -472,7 +424,7 @@ int run(const facelab::Config& config) {
         std::vector<face_lab::FaceSample> samples;
         std::size_t evaluated = 0;
         for (const auto& face : observations) {
-            auto sample = measure_face(bgr, detections.row(face.row), face.box, options);
+            auto sample = face_lab::measure_face(bgr, detections.row(face.row), face.box, options);
             if (sample.quality_reasons.empty()) {
                 if (!recognizer) sample.quality_reasons.push_back("recognition_disabled");
                 else if (evaluated >= options.at("max_identity_faces").get<std::size_t>()) sample.quality_reasons.push_back("processing_limit");
@@ -487,9 +439,10 @@ int run(const facelab::Config& config) {
         if (!running) break;
         performance.recognition_ms = std::chrono::duration<double, std::milli>(Clock::now() - recognition_begin).count();
         const auto preview_begin = Clock::now();
-        auto preview = jpeg_bytes(bgr, 75);
+        auto preview = face_lab::jpeg_bytes(bgr, 75);
         performance.preview_ms = std::chrono::duration<double, std::milli>(Clock::now() - preview_begin).count();
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        inference_lock.unlock();
         const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, elapsed);
         boxes.draw(visible);
         const auto now = Clock::now();

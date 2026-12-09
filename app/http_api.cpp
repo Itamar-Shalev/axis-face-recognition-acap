@@ -31,14 +31,16 @@ namespace face_lab {
 namespace {
 
 constexpr std::size_t kBodyLimit = 64 * 1024;
+constexpr std::size_t kPhotoUploadLimit = 3 * 1024 * 1024;
 constexpr std::size_t kGalleryImportLimit = 64 * 1024 * 1024;
 constexpr std::size_t kResponseLimit = 80 * 1024 * 1024;
 constexpr std::size_t kQueryLimit = 4096;
-constexpr std::array<std::string_view, 6> kGetOperations = {
-    "state", "frame", "capture", "portrait", "gallery_export", "session"};
-constexpr std::array<std::string_view, 9> kPostOperations = {
+constexpr std::array<std::string_view, 7> kGetOperations = {
+    "state", "frame", "capture", "portrait", "reference", "gallery_export", "session"};
+constexpr std::array<std::string_view, 14> kPostOperations = {
     "enroll", "person_update", "person_delete", "capture_delete", "captures_clear",
-    "settings", "events_clear", "integration_test", "gallery_import"};
+    "settings", "events_clear", "integration_test", "gallery_import", "person_upload",
+    "person_reference_primary", "person_reference_delete", "group_save", "group_delete"};
 
 HttpResponse failure(int status, const char* message, const char* code = "http_request_failed") {
     HttpResponse response;
@@ -361,7 +363,8 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
         }
         if (content_length.empty()) return failure(411, "Content-Length is required");
 
-        const auto limit = input.op == "gallery_import" ? kGalleryImportLimit : kBodyLimit;
+        const auto limit = input.op == "gallery_import" ? kGalleryImportLimit :
+            input.op == "person_upload" ? kPhotoUploadLimit : kBodyLimit;
         if (!parse_size(content_length, limit, length))
             return failure(413, "Request body exceeds the permitted size or has invalid length");
         if (length == 0) return failure(400, "A JSON request body is required");
