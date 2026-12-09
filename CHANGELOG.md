@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1 — FastCGI startup compatibility
+
+- Fix the startup guard that rejected the AXIS-provided FastCGI endpoint before
+  opening the listener, causing repeated process restarts and HTTP 503 in the GUI.
+- Permit replacement of a stale socket regardless of its previous owner, an
+  empty runtime placeholder, or a symlink; preserve a symlink's target.
+- Verify the newly created socket and remove only that same filesystem entry
+  during cleanup. Preserve nonempty data files, directories and special files.
+- Add startup metadata and an explicit `FastCGI API ready` log message.
+- Add real transport regression cases for preexisting endpoints, forced
+  termination/restart and cleanup after a replacement endpoint is created.
+- Update over the existing installation to retain application data. The
+  runtime storage and gallery formats are unchanged.
+
 ## 0.2.0 — GUI and on-camera enrollment
 
 - Add an administrator-only Open page with live frame/box synchronization, capture
