@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -33,17 +34,17 @@ constexpr std::size_t kBodyLimit = 64 * 1024;
 constexpr std::size_t kGalleryImportLimit = 64 * 1024 * 1024;
 constexpr std::size_t kResponseLimit = 80 * 1024 * 1024;
 constexpr std::size_t kQueryLimit = 4096;
-constexpr std::array<std::string_view, 5> kGetOperations = {
-    "state", "frame", "capture", "portrait", "gallery_export"};
+constexpr std::array<std::string_view, 6> kGetOperations = {
+    "state", "frame", "capture", "portrait", "gallery_export", "session"};
 constexpr std::array<std::string_view, 9> kPostOperations = {
     "enroll", "person_update", "person_delete", "capture_delete", "captures_clear",
     "settings", "events_clear", "integration_test", "gallery_import"};
 
-HttpResponse failure(int status, const char* message) {
+HttpResponse failure(int status, const char* message, const char* code = "http_request_failed") {
     HttpResponse response;
     response.status = status;
-    // All messages passed here are fixed strings, never request-derived values.
-    response.body = std::string("{\"ok\":false,\"error\":\"http_request_failed\",\"message\":\"") +
+    // All messages and codes passed here are fixed strings, never request data.
+    response.body = std::string("{\"ok\":false,\"error\":\"") + code + "\",\"message\":\"" +
                     message + "\"}";
     if (status == 405) response.headers.emplace("Allow", "GET, POST");
     return response;
@@ -77,6 +78,40 @@ bool bounded_param(FCGX_Request& request, const char* name, std::size_t limit,
     if (length > limit) return false;
     result.assign(raw, length);
     return true;
+}
+
+// Apache supplies administrator authentication for this endpoint. A fresh,
+// process-local capability proves that a POST caller could read its protected
+// JSON session response. The browser's same-origin policy prevents another
+// origin from reading it; no CORS permission is emitted by this API.
+// Never persist, log, put in URLs, or reuse this value after API restart.
+bool create_write_token(std::string& result) {
+    std::array<unsigned char, 32> random{};
+    std::size_t offset = 0;
+    while (offset < random.size()) {
+        const auto received = ::getrandom(random.data() + offset, random.size() - offset, 0);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) return false;
+        offset += static_cast<std::size_t>(received);
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    result.clear();
+    result.reserve(random.size() * 2);
+    for (const auto byte : random) {
+        result.push_back(hex[byte >> 4]);
+        result.push_back(hex[byte & 15]);
+    }
+    return true;
+}
+
+bool write_token_matches(const std::string& expected, const std::string& supplied) {
+    if (expected.size() != 64 || supplied.size() != expected.size()) return false;
+    // Compare all bytes; token contents must not control an early return.
+    volatile unsigned int difference = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        difference |= static_cast<unsigned char>(expected[i]) ^
+                      static_cast<unsigned char>(supplied[i]);
+    return difference == 0;
 }
 
 int hex_digit(char value) {
@@ -198,19 +233,24 @@ bool parse_authority(const std::string& raw, unsigned int default_port,
     return true;
 }
 
-// Return a fixed diagnostic code, never request data. Fetch Metadata describes
-// the browser-visible origin even when a web-server/FastCGI hop omits HTTPS or
-// reports its internal scheme/port. Sec-Fetch-Site is browser-controlled: page
-// JavaScript cannot turn a cross-origin request into "same-origin".
+bool parse_origin(const std::string& origin, std::string& scheme, Authority& authority) {
+    const auto separator = origin.find("://");
+    if (separator == std::string::npos) return false;
+    scheme = lower_ascii(origin.substr(0, separator));
+    if (scheme != "http" && scheme != "https") return false;
+    return parse_authority(origin.substr(separator + 3), scheme == "https" ? 443 : 80,
+                           authority);
+}
+
+// Legacy read-only routes can use the metadata as defense in depth. Writes use
+// the session capability instead: FastCGI's Host/scheme can describe an internal
+// connection and Fetch Metadata is not guaranteed to reach the application.
+// Return only fixed diagnostic codes, never request-derived values.
 const char* origin_rejection_reason(FCGX_Request& request, const std::string& origin,
                                     bool browser_same_origin) {
-    const auto separator = origin.find("://");
-    if (separator == std::string::npos) return "invalid_origin";
-    const std::string origin_scheme = lower_ascii(origin.substr(0, separator));
-    if (origin_scheme != "http" && origin_scheme != "https") return "invalid_origin";
+    std::string origin_scheme;
     Authority origin_authority;
-    if (!parse_authority(origin.substr(separator + 3), origin_scheme == "https" ? 443 : 80,
-                         origin_authority)) return "invalid_origin";
+    if (!parse_origin(origin, origin_scheme, origin_authority)) return "invalid_origin";
 
     std::string host;
     if (!bounded_param(request, "HTTP_HOST", 512, host) ||
@@ -252,7 +292,7 @@ bool json_content_type(const std::string& value) {
 }
 
 std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& input,
-                                           std::size_t& length) {
+                                           std::size_t& length, const std::string& write_token) {
     length = 0;
     std::string query;
     if (!bounded_param(request, "REQUEST_METHOD", 16, input.method) ||
@@ -279,7 +319,18 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
         return failure(403, "Cross-origin requests are not allowed");
     }
     if (!origin.empty()) {
-        const char* reason = origin_rejection_reason(request, origin, fetch_site == "same-origin");
+        const char* reason = nullptr;
+        if (post_operation || input.op == "session") {
+            // The session route has no side effect and returns non-cacheable,
+            // non-executable JSON. SOP, authentication and the denied preflight
+            // protect its token, independently of forwarded target metadata.
+            // Explicit cross-site Fetch Metadata was already rejected above.
+            std::string scheme;
+            Authority authority;
+            if (!parse_origin(origin, scheme, authority)) reason = "invalid_origin";
+        } else {
+            reason = origin_rejection_reason(request, origin, fetch_site == "same-origin");
+        }
         if (reason) {
             syslog(LOG_WARNING,
                    "API request rejected: origin_policy=%s fetch_metadata=%s method=%s op=%s",
@@ -299,6 +350,15 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
             return failure(415, "Content-Type must be application/json");
         if (!bounded_param(request, "HTTP_X_FACELAB_REQUEST", 8, marker) || marker != "1")
             return failure(403, "X-FaceLab-Request header is required");
+        std::string supplied_token;
+        if (!bounded_param(request, "HTTP_X_FACELAB_CSRF", 64, supplied_token) ||
+            !write_token_matches(write_token, supplied_token)) {
+            syslog(LOG_WARNING, "API request rejected: write_session=invalid method=POST op=%s",
+                   input.op.c_str());
+            return failure(403,
+                "The write session is missing or expired. Refresh the application and try again.",
+                "write_session_required");
+        }
         if (content_length.empty()) return failure(411, "Content-Length is required");
 
         const auto limit = input.op == "gallery_import" ? kGalleryImportLimit : kBodyLimit;
@@ -312,10 +372,16 @@ std::optional<HttpResponse> prepare_request(FCGX_Request& request, HttpRequest& 
     return std::nullopt;
 }
 
-HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler) {
+HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler,
+                     const std::string& write_token) {
     HttpRequest input;
     std::size_t length = 0;
-    if (auto error = prepare_request(request, input, length)) return std::move(*error);
+    if (auto error = prepare_request(request, input, length, write_token)) return std::move(*error);
+    if (input.op == "session") {
+        HttpResponse response;
+        response.body = "{\"ok\":true,\"csrf_token\":\"" + write_token + "\"}";
+        return response;
+    }
     if (length > 0) {
         input.body.resize(length);
         const int received = FCGX_GetStr(input.body.data(), static_cast<int>(length), request.in);
@@ -426,6 +492,7 @@ struct HttpApi::Impl {
     explicit Impl(Handler function) : handler(std::move(function)) {}
 
     Handler handler;
+    std::string write_token;
     std::atomic<bool> active{false};
     std::atomic<bool> stopping{false};
     int listener = -1;
@@ -495,7 +562,7 @@ struct HttpApi::Impl {
             if (result != 0) break;
             if (!stopping.load()) {
                 try {
-                    respond(request, process(request, handler));
+                    respond(request, process(request, handler, write_token));
                 } catch (...) {
                     // Never expose request data or application secrets in logs.
                     syslog(LOG_ERR, "FastCGI request could not be processed");
@@ -551,6 +618,11 @@ bool HttpApi::start(std::string& error) {
     }
     if (!impl_->handler) {
         error = "The HTTP API requires a request handler";
+        return false;
+    }
+    impl_->write_token.clear();
+    if (!create_write_token(impl_->write_token)) {
+        error = "Cannot initialize the API write session from operating-system randomness";
         return false;
     }
     const char* socket = std::getenv("FCGI_SOCKET_NAME");
@@ -637,6 +709,7 @@ void HttpApi::stop() noexcept {
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_->active = false;
     impl_->cleanup_socket();
+    impl_->write_token.clear();
 }
 
 bool HttpApi::running() const noexcept { return impl_->active.load(); }

@@ -489,7 +489,7 @@ public:
         for (auto it = event_history.rbegin(); it != event_history.rend() && recent_events.size() < 100; ++it) recent_events.push_back(*it);
         const auto integrations = events.snapshot();
         const auto age = std::chrono::duration<double>(Clock::now() - last_frame_time).count();
-        return {{"ok", true}, {"version", "0.2.2"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"},
+        return {{"ok", true}, {"version", "0.2.3"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"},
                 {"cpu_threads_available", cpu_threads_available()}}},
             {"status", {{"running", running && frame_seq > 0 && age < 5}, {"gallery_people", gallery.at("people").size()},
                 {"fps", fps}, {"inference_ms", inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},

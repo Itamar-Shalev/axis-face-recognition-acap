@@ -389,7 +389,7 @@ int run(const facelab::Config& config) {
     StopStream stop{stream.get()};
     // Destruction joins this producer before StopStream stops/frees VDO.
     CaptureProducer capture(stream.get(), fd, width, height, pitch, initial_fps);
-    syslog(LOG_INFO, "Face Recognition Lab 0.2.2: RGB %ux%u pitch=%u, detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
+    syslog(LOG_INFO, "Face Recognition Lab 0.2.3: RGB %ux%u pitch=%u, detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
         width, height, pitch, detector_size.width, detector_size.height, cpu_threads, initial_fps);
     auto last_frame = Clock::now();
     auto last_report = last_frame;
