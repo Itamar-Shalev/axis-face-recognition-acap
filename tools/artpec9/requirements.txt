@@ -1,0 +1,8 @@
+# Optional model preparation only; never an application/runtime dependency.
+# Verified together in an isolated Linux CPython 3.12 environment.
+tensorflow-cpu==2.19.0
+numpy==2.1.3
+onnx==1.18.0
+onnxruntime==1.32.0
+opencv-python-headless==4.14.0.94
+flatbuffers==25.12.19

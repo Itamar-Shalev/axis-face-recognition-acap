@@ -1,0 +1,480 @@
+{
+  "schema_version": 1,
+  "scope": "Host-only toolchain evidence; not ARTPEC-9 device validation or face-accuracy evidence",
+  "calibration": "8 deterministic synthetic tensors per model; not suitable for recognition or enrollment",
+  "source": "Exact checksum-pinned public OpenCV models from scripts/fetch_model.py",
+  "models": {
+    "yunet": {
+      "status": "synthetic_compile_smoke_only",
+      "source_sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+      "candidate_sha256": "b49719aa05ff344e53f68bf3e82bf70800f05d85acfa86feb9d61547c976b6e7",
+      "size_bytes": 124768,
+      "calibration_count": 8,
+      "conversion_tensorflow_version": "2.19.0",
+      "conversion_onnx_version": "1.18.0",
+      "validation_onnxruntime_version": "1.32.0",
+      "numpy_version": "2.1.3",
+      "float_translation_max_absolute_error": 5.841255187988281e-06,
+      "float_translation_max_relative_error": 2.3017417647919402e-05,
+      "inputs": [
+        {
+          "name": "serving_default_image:0",
+          "tensor_index": 0,
+          "shape": [
+            1,
+            384,
+            640,
+            3
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.9999999403953552,
+            -128
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "PartitionedCall:0",
+          "tensor_index": 167,
+          "shape": [
+            1,
+            960,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.008455724455416203,
+            21
+          ]
+        },
+        {
+          "name": "PartitionedCall:3",
+          "tensor_index": 164,
+          "shape": [
+            1,
+            960,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:5",
+          "tensor_index": 182,
+          "shape": [
+            1,
+            3840,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:7",
+          "tensor_index": 156,
+          "shape": [
+            1,
+            240,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.045404255390167236,
+            20
+          ]
+        },
+        {
+          "name": "PartitionedCall:11",
+          "tensor_index": 189,
+          "shape": [
+            1,
+            3840,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:10",
+          "tensor_index": 153,
+          "shape": [
+            1,
+            240,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:6",
+          "tensor_index": 174,
+          "shape": [
+            1,
+            960,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.004384851083159447,
+            -108
+          ]
+        },
+        {
+          "name": "PartitionedCall:4",
+          "tensor_index": 146,
+          "shape": [
+            1,
+            240,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:9",
+          "tensor_index": 171,
+          "shape": [
+            1,
+            960,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        {
+          "name": "PartitionedCall:8",
+          "tensor_index": 192,
+          "shape": [
+            1,
+            3840,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.010904167778789997,
+            -42
+          ]
+        },
+        {
+          "name": "PartitionedCall:1",
+          "tensor_index": 149,
+          "shape": [
+            1,
+            240,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.013504518195986748,
+            -54
+          ]
+        },
+        {
+          "name": "PartitionedCall:2",
+          "tensor_index": 185,
+          "shape": [
+            1,
+            3840,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.0068384758196771145,
+            -46
+          ]
+        }
+      ],
+      "operators": {
+        "PAD": 1,
+        "CONV_2D": 33,
+        "DEPTHWISE_CONV_2D": 20,
+        "MAX_POOL_2D": 4,
+        "LOGISTIC": 6,
+        "RESHAPE": 12,
+        "RESIZE_NEAREST_NEIGHBOR": 2,
+        "ADD": 2
+      },
+      "expanded_channel_constants": 0,
+      "preprocessing": "raw BGR0..255 NHWC; aspect-preserving resize to fit640x384 then zero-pad bottom/right",
+      "device_backend": "a9-dlpu-tflite",
+      "device_load_verified": false,
+      "recognition_accuracy_verified": false,
+      "use_for_enrollment": false,
+      "notes": "No personal images uploaded. Synthetic calibration does not measure recognition accuracy. Do not deploy this smoke artifact as a production face model.",
+      "constant_shape_rewrite_host_output_exact_match": true,
+      "host_int8_inference_verified": true,
+      "output_semantics": {
+        "bbox_16": {
+          "name": "PartitionedCall:0",
+          "tensor_index": 167,
+          "shape": [
+            1,
+            960,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.008455724455416203,
+            21
+          ]
+        },
+        "bbox_32": {
+          "name": "PartitionedCall:1",
+          "tensor_index": 149,
+          "shape": [
+            1,
+            240,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.013504518195986748,
+            -54
+          ]
+        },
+        "bbox_8": {
+          "name": "PartitionedCall:2",
+          "tensor_index": 185,
+          "shape": [
+            1,
+            3840,
+            4
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.0068384758196771145,
+            -46
+          ]
+        },
+        "cls_16": {
+          "name": "PartitionedCall:3",
+          "tensor_index": 164,
+          "shape": [
+            1,
+            960,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        "cls_32": {
+          "name": "PartitionedCall:4",
+          "tensor_index": 146,
+          "shape": [
+            1,
+            240,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        "cls_8": {
+          "name": "PartitionedCall:5",
+          "tensor_index": 182,
+          "shape": [
+            1,
+            3840,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        "kps_16": {
+          "name": "PartitionedCall:6",
+          "tensor_index": 174,
+          "shape": [
+            1,
+            960,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.004384851083159447,
+            -108
+          ]
+        },
+        "kps_32": {
+          "name": "PartitionedCall:7",
+          "tensor_index": 156,
+          "shape": [
+            1,
+            240,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.045404255390167236,
+            20
+          ]
+        },
+        "kps_8": {
+          "name": "PartitionedCall:8",
+          "tensor_index": 192,
+          "shape": [
+            1,
+            3840,
+            10
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.010904167778789997,
+            -42
+          ]
+        },
+        "obj_16": {
+          "name": "PartitionedCall:9",
+          "tensor_index": 171,
+          "shape": [
+            1,
+            960,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        "obj_32": {
+          "name": "PartitionedCall:10",
+          "tensor_index": 153,
+          "shape": [
+            1,
+            240,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        },
+        "obj_8": {
+          "name": "PartitionedCall:11",
+          "tensor_index": 189,
+          "shape": [
+            1,
+            3840,
+            1
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00390625,
+            -128
+          ]
+        }
+      },
+      "unquantized_float_tensor_count": 0,
+      "mul_shapes_are_4d": true
+    },
+    "sface": {
+      "status": "synthetic_compile_smoke_only",
+      "source_sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+      "candidate_sha256": "e550413d9267c65f5633215974345bc43080bc3351fc4da1577b902c046823b1",
+      "size_bytes": 9966792,
+      "calibration_count": 8,
+      "conversion_tensorflow_version": "2.19.0",
+      "conversion_onnx_version": "1.18.0",
+      "validation_onnxruntime_version": "1.32.0",
+      "numpy_version": "2.1.3",
+      "float_translation_max_absolute_error": 2.086162567138672e-06,
+      "float_translation_max_relative_error": 2.0278276401376515e-06,
+      "inputs": [
+        {
+          "name": "serving_default_image:0",
+          "tensor_index": 0,
+          "shape": [
+            1,
+            112,
+            112,
+            3
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.00781248789280653,
+            0
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "PartitionedCall:0",
+          "tensor_index": 227,
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.009934540838003159,
+            8
+          ]
+        }
+      ],
+      "operators": {
+        "CONV_2D": 14,
+        "MUL": 54,
+        "RELU": 27,
+        "ADD": 27,
+        "DEPTHWISE_CONV_2D": 13,
+        "PAD": 4,
+        "RESHAPE": 1,
+        "FULLY_CONNECTED": 1
+      },
+      "expanded_channel_constants": 6,
+      "preprocessing": "five-landmark aligned112x112, RGB NHWC, (pixel-127.5)/128 before quantization",
+      "device_backend": "a9-dlpu-tflite",
+      "device_load_verified": false,
+      "recognition_accuracy_verified": false,
+      "use_for_enrollment": false,
+      "notes": "No personal images uploaded. Synthetic calibration does not measure recognition accuracy. Do not deploy this smoke artifact as a production face model.",
+      "constant_shape_rewrite_host_output_exact_match": true,
+      "host_int8_inference_verified": true,
+      "output_semantics": {
+        "fc1": {
+          "name": "PartitionedCall:0",
+          "tensor_index": 227,
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "<class 'numpy.int8'>",
+          "quantization": [
+            0.009934540838003159,
+            8
+          ]
+        }
+      },
+      "unquantized_float_tensor_count": 0,
+      "mul_shapes_are_4d": true
+    }
+  }
+}
