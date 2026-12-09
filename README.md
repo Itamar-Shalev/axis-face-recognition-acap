@@ -31,7 +31,7 @@ enrollment workflow.
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, version `0.2.0` |
+| Package | `face_recognition`, version `0.2.1` |
 | Models | Pinned OpenCV YuNet and SFace ONNX models |
 | Execution | On-camera CPU, one OpenCV thread; **DLPU acceleration is not implemented** |
 | Source / detector | Request 1280 × 720 RGB; run detection on an aspect-preserving image with longest edge 640 |

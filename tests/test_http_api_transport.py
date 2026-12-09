@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -131,13 +133,14 @@ class Fixture:
         assert "access-control-allow-origin" not in headers
         return status, headers, response_body
 
-    def stop(self) -> int:
+    def stop(self, *, expect_path_removed: bool = True) -> int:
         if self.process.poll() is not None:
             raise AssertionError("Fixture exited unexpectedly")
         output, errors = self.process.communicate("stop\n", timeout=9)
         assert self.process.returncode == 0, errors
         assert output.startswith("STOPPED "), output
-        assert not self.path.exists(), "The socket must be removed after stop"
+        if expect_path_removed:
+            assert not os.path.lexists(self.path), "The socket must be removed after stop"
         return int(output.split()[1])
 
     def abort(self) -> None:
@@ -148,6 +151,7 @@ class Fixture:
 
 def run(executable: str) -> None:
     passed = 0
+    skipped = 0
     with tempfile.TemporaryDirectory(prefix="facelab-http-") as directory:
         path = Path(directory) / "api.sock"
         fixture = Fixture(executable, path)
@@ -263,14 +267,126 @@ def run(executable: str) -> None:
             persistent.close()
             fixture.abort()
 
-        # A stale regular file cannot be removed by libfcgi's socket creation.
+        def starts_and_serves() -> None:
+            # Exercise the real listener and protocol after replacing an entry;
+            # successful start alone does not prove Apache could send a request.
+            candidate = Fixture(executable, path)
+            try:
+                current = path.lstat()
+                assert stat.S_ISSOCK(current.st_mode)
+                assert current.st_uid == os.geteuid()
+                assert candidate.request()[0] == 200
+                assert candidate.stop() < 1500
+            finally:
+                candidate.abort()
+
+        # AXIS supplies the runtime pathname. It may already have an empty
+        # placeholder, rather than a socket owned by the application process.
+        path.touch()
+        starts_and_serves()
+        passed += 1
+
+        # Closing a bound Unix socket leaves its filesystem entry behind. A
+        # subsequent app start must replace that stale entry and accept traffic.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(path))
+        starts_and_serves()
+        passed += 1
+
+        # Replacement unlinks a symlink itself, without following the target.
+        target = Path(directory) / "preserved-target.txt"
+        target.write_text("keep this target unchanged", encoding="utf-8")
+        target_before = target.stat()
+        path.symlink_to(target)
+        starts_and_serves()
+        target_after = target.stat()
+        assert target.read_text(encoding="utf-8") == "keep this target unchanged"
+        assert (target_after.st_dev, target_after.st_ino, target_after.st_mode) == (
+            target_before.st_dev, target_before.st_ino, target_before.st_mode)
+        passed += 1
+
+        # A killed app cannot run its cleanup. A fresh instance must recover
+        # from the actual socket left by the previous application process.
+        crashed = Fixture(executable, path)
+        try:
+            assert crashed.request()[0] == 200
+        finally:
+            crashed.abort()
+        assert stat.S_ISSOCK(path.lstat().st_mode)
+        starts_and_serves()
+        passed += 1
+
+        # A newer owner may replace the pathname while this listener still
+        # exists. Cleanup must compare the created inode, not just socket type
+        # or UID, and must leave the replacement socket intact.
+        fixture = Fixture(executable, path)
+        previous_path = Path(directory) / "previous-listener.sock"
+        try:
+            assert fixture.request()[0] == 200
+            path.rename(previous_path)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+                replacement.bind(str(path))
+                replacement_before = path.lstat()
+                assert fixture.stop(expect_path_removed=False) < 1500
+                replacement_after = path.lstat()
+                assert stat.S_ISSOCK(replacement_after.st_mode)
+                assert (replacement_after.st_dev, replacement_after.st_ino) == (
+                    replacement_before.st_dev, replacement_before.st_ino)
+            path.unlink()
+            previous_path.unlink()
+            passed += 1
+        finally:
+            fixture.abort()
+
+        # A privileged launcher can leave a socket with a different UID. The
+        # app still owns its parent directory and can replace the entry. CI has
+        # passwordless sudo; host runs without it explicitly report a skip.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(path))
+        sudo = shutil.which("sudo")
+        foreign_uid = 65534 if os.geteuid() != 65534 else 65533
+        ownership = None
+        if sudo:
+            ownership = subprocess.run(
+                [sudo, "-n", "chown", str(foreign_uid), "--", str(path)],
+                capture_output=True, text=True, timeout=5,
+            )
+        if ownership is not None and ownership.returncode == 0:
+            assert path.lstat().st_uid == foreign_uid
+            starts_and_serves()
+            passed += 1
+        else:
+            print("SKIPPED foreign-owned socket: passwordless sudo chown is unavailable")
+            path.unlink()
+            skipped += 1
+
+        # A nonempty file is not a disposable runtime placeholder.
         path.write_text("do not remove", encoding="utf-8")
         result = subprocess.run([executable], env=dict(os.environ, FCGI_SOCKET_NAME=str(path)),
                                 capture_output=True, text=True, timeout=5)
         assert result.returncode == 1 and path.read_text() == "do not remove"
         passed += 1
+        path.unlink()
 
-    print(f"Passed {passed} FastCGI transport checks")
+        # Invalid runtime path types must fail without altering the object.
+        path.mkdir()
+        sentinel = path / "preserved.txt"
+        sentinel.write_text("keep directory contents", encoding="utf-8")
+        result = subprocess.run([executable], env=dict(os.environ, FCGI_SOCKET_NAME=str(path)),
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 1 and sentinel.read_text() == "keep directory contents"
+        passed += 1
+        sentinel.unlink()
+        path.rmdir()
+
+        os.mkfifo(path, 0o600)
+        result = subprocess.run([executable], env=dict(os.environ, FCGI_SOCKET_NAME=str(path)),
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 1 and stat.S_ISFIFO(path.lstat().st_mode)
+        passed += 1
+        path.unlink()
+
+    print(f"Passed {passed} FastCGI transport checks; skipped {skipped}")
 
 
 if __name__ == "__main__":

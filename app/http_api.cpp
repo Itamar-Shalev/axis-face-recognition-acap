@@ -403,6 +403,12 @@ struct HttpApi::Impl {
     std::mutex connection_mutex;
     int cancellation_fd = -1;
     std::string socket_path;
+    // Record the filesystem entry after bind. A socket descriptor's inode is
+    // different from its pathname inode on Linux, so fstat(listener) is not a
+    // substitute for this identity when deciding what shutdown may unlink.
+    dev_t socket_device = 0;
+    ino_t socket_inode = 0;
+    bool owns_socket_entry = false;
     std::thread worker;
 
     bool guard_connection(int connection) noexcept {
@@ -492,8 +498,13 @@ struct HttpApi::Impl {
         if (listener >= 0) {
             ::close(listener);
             listener = -1;
-            if (!socket_path.empty()) ::unlink(socket_path.c_str());
         }
+        struct stat current{};
+        if (owns_socket_entry && !socket_path.empty() &&
+            ::lstat(socket_path.c_str(), &current) == 0 && S_ISSOCK(current.st_mode) &&
+            current.st_dev == socket_device && current.st_ino == socket_inode)
+            ::unlink(socket_path.c_str());
+        owns_socket_entry = false;
         socket_path.clear();
     }
 };
@@ -520,13 +531,26 @@ bool HttpApi::start(std::string& error) {
     impl_->socket_path = socket;
     struct stat prior{};
     const int inspected = ::lstat(socket, &prior);
-    if (inspected == 0 && (!S_ISSOCK(prior.st_mode) || prior.st_uid != ::geteuid())) {
-        error = "The FastCGI socket path is not an application-owned socket";
-        impl_->socket_path.clear();
-        return false;
+    if (inspected == 0) {
+        syslog(LOG_INFO, "FastCGI startup: existing endpoint mode=%#o uid=%lu euid=%lu path=%s",
+               static_cast<unsigned int>(prior.st_mode),
+               static_cast<unsigned long>(prior.st_uid),
+               static_cast<unsigned long>(::geteuid()), socket);
+        // AXIS supplies this runtime path in the process environment. Its
+        // initial entry need not already be a socket owned by this app. Match
+        // the official SDK example: FCGX_OpenSocket replaces the pathname
+        // before binding. A symlink is unlinked, never followed. Keep a guard
+        // against deleting a nonempty data file, directory or special device.
+        const bool replaceable = S_ISSOCK(prior.st_mode) || S_ISLNK(prior.st_mode) ||
+                                 (S_ISREG(prior.st_mode) && prior.st_size == 0);
+        if (!replaceable) {
+            error = "The FastCGI endpoint contains a nonempty file or unsupported file type; see startup metadata";
+            impl_->socket_path.clear();
+            return false;
+        }
     }
     if (inspected != 0 && errno != ENOENT) {
-        error = "Cannot inspect the FastCGI socket path";
+        error = std::string("Cannot inspect the FastCGI socket path: ") + std::strerror(errno);
         impl_->socket_path.clear();
         return false;
     }
@@ -537,15 +561,26 @@ bool HttpApi::start(std::string& error) {
     }
     impl_->listener = FCGX_OpenSocket(socket, 16);
     if (impl_->listener < 0) {
-        error = "Cannot create the FastCGI socket";
+        error = std::string("Cannot create the FastCGI socket: ") + std::strerror(errno);
         impl_->socket_path.clear();
         return false;
     }
+    struct stat created{};
+    if (::lstat(socket, &created) != 0 || !S_ISSOCK(created.st_mode) ||
+        created.st_uid != ::geteuid()) {
+        error = "Cannot verify the newly created FastCGI socket";
+        impl_->cleanup_socket();
+        return false;
+    }
+    impl_->socket_device = created.st_dev;
+    impl_->socket_inode = created.st_ino;
+    impl_->owns_socket_entry = true;
     // AXIS Apache connects as another account. The SDK example grants mode
     // 0777; a Unix socket only requires read/write permissions (0666). The
     // platform-supplied path and HTTP admin rule remain the access boundary.
     if (::chmod(socket, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) != 0) {
-        error = "Cannot grant the camera web server access to the FastCGI socket";
+        error = std::string("Cannot grant the camera web server access to the FastCGI socket: ") +
+                std::strerror(errno);
         impl_->cleanup_socket();
         return false;
     }
@@ -559,6 +594,8 @@ bool HttpApi::start(std::string& error) {
         impl_->cleanup_socket();
         return false;
     }
+    syslog(LOG_INFO, "FastCGI API ready: path=%s uid=%lu mode=0666", socket,
+           static_cast<unsigned long>(::geteuid()));
     return true;
 }
 
