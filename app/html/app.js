@@ -314,6 +314,7 @@
     return svg;
   }
 
+  // BEGIN API TRANSPORT
   function apiUrl(operation, params = {}) {
     const url = new URL('api.cgi', location.href);
     url.searchParams.set('op', operation);
@@ -322,30 +323,70 @@
   }
 
   async function api(operation, payload) {
+    const mutation = payload !== undefined;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), payload === undefined ? 10000 : 30000);
+    // One deadline covers the handshake and the write. A failed or interrupted
+    // mutation is never replayed automatically: it may already have committed.
+    const timeout = setTimeout(() => controller.abort(), mutation ? 30000 : 10000);
     try {
+      const headers = {'Accept': 'application/json'};
+      if (mutation) {
+        // Obtain a fresh capability from this authenticated API for each write.
+        // It stays in this call only, never in a URL, persistent storage or log.
+        // Do not infer the public HTTPS origin from FastCGI's internal metadata.
+        const sessionResponse = await fetch(apiUrl('session'), {
+          method: 'GET', credentials: 'same-origin', mode: 'same-origin',
+          redirect: 'error', cache: 'no-store', signal: controller.signal,
+          headers: {'Accept': 'application/json'},
+        });
+        if (sessionResponse.status === 401 || sessionResponse.status === 403) {
+          throw new Error('Camera administrator access is required to save changes. Sign in to the camera and reopen this application.');
+        }
+        if (sessionResponse.status === 404) {
+          throw new Error('The running application does not provide a write session. Confirm the latest version is running, then refresh this page with Ctrl+F5.');
+        }
+        if (!sessionResponse.ok) {
+          throw new Error('Could not start a write session (HTTP ' + sessionResponse.status + '). Check that the application is running, then try again.');
+        }
+        let session;
+        try { session = await sessionResponse.json(); } catch (error) {
+          if (error.name === 'AbortError') throw error;
+          throw new Error('Could not establish a write session. Refresh this page with Ctrl+F5 and try again.');
+        }
+        if (!session || typeof session !== 'object' || Array.isArray(session) || session.ok !== true || typeof session.csrf_token !== 'string' || !/^[0-9a-f]{64}$/.test(session.csrf_token)) {
+          throw new Error('Could not establish a write session. Refresh this page with Ctrl+F5 and try again.');
+        }
+        // A timeout may occur just as a completed JSON response is delivered.
+        if (controller.signal.aborted) throw Object.assign(new Error('Request aborted'), {name: 'AbortError'});
+        headers['Content-Type'] = 'application/json';
+        headers['X-FaceLab-Request'] = '1';
+        headers['X-FaceLab-CSRF'] = session.csrf_token;
+      }
       const response = await fetch(apiUrl(operation), {
-        method: payload === undefined ? 'GET' : 'POST',
-        credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-        headers: payload === undefined ? {'Accept': 'application/json'} : {
-          'Accept': 'application/json', 'Content-Type': 'application/json', 'X-FaceLab-Request': '1',
-        },
-        body: payload === undefined ? undefined : JSON.stringify(payload),
+        method: mutation ? 'POST' : 'GET',
+        credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
+        cache: 'no-store', signal: controller.signal, headers,
+        body: mutation ? JSON.stringify(payload) : undefined,
       });
       let data;
-      try { data = await response.json(); } catch (_) {
+      try { data = await response.json(); } catch (error) {
+        if (error.name === 'AbortError') throw error;
         if (response.status === 401 || response.status === 403) throw new Error('Camera authentication is required. Sign in to the camera and reopen this application.');
         throw new Error('The camera returned an unexpected response (HTTP ' + response.status + '). Check that the application is running.');
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('The camera returned an unexpected API response. Check that the application is running.');
+      if (mutation && response.status === 403 && data.error === 'write_session_required') {
+        throw new Error('The write session expired or was rejected. Refresh this page with Ctrl+F5 and try again.');
       }
       if (!response.ok || data.ok === false) throw new Error(data.message || 'The camera could not complete this request (HTTP ' + response.status + ').');
       return data;
     } catch (error) {
-      if (error.name === 'AbortError') throw new Error('The camera did not respond in time. Please try again.');
-      if (error instanceof TypeError) throw new Error('Could not reach the application. Check your connection and the camera’s Apps page.');
+      if (error.name === 'AbortError') throw new Error(mutation ? 'The camera did not respond in time. Check whether the change was saved before trying again.' : 'The camera did not respond in time. Please try again.');
+      if (error instanceof TypeError) throw new Error(mutation ? 'The connection was interrupted. Check whether the change was saved before trying again.' : 'Could not reach the application. Check your connection and the camera’s Apps page.');
       throw error;
     } finally { clearTimeout(timeout); }
   }
+  // END API TRANSPORT
 
   // VAPIX is a separate, administrator-authenticated API on this same camera.
   // Client configuration can contain credentials: only its status fields are read.
