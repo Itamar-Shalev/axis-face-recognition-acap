@@ -1,4 +1,44 @@
-# Version 0.2.1 startup fix — 2026-12-09
+# Version 0.2.2 — writes, video and performance — 2026-12-09
+
+## Observed problem and scope
+
+The user reported that 0.2.1 now starts. Camera screenshots show a connected
+API, capture history and a loaded identity, but both enrollment and settings
+return `Cross-origin requests are not allowed`. The screen also reports CPU
+analysis at about 3 FPS and a 321 ms latest analysis in an empty scene.
+These are user-provided observations, not a controlled throughput benchmark.
+
+The 0.2.1 request adapter derived the external scheme from FastCGI environment
+variables. It could classify an HTTPS browser request as HTTP if the camera's
+internal handoff omitted or changed those values. The exact CGI environment on
+this camera has not been captured. The new regression reproduces that mismatch
+and the patch accepts a browser-controlled `Sec-Fetch-Site: same-origin` signal
+while still validating Origin syntax and normalized host/port. Foreign origins,
+cross-site metadata, malformed origins and invalid mutation headers remain
+rejected. The app does not trust arbitrary forwarded headers.
+
+Native H.264 video now uses the documented camera endpoint independently of
+inference. Exact analyzed-frame mode remains available. CPU settings, latest-frame
+handoff and timing are implemented as described in [GUI_GUIDE.md](GUI_GUIDE.md).
+The changes do not establish a 25 FPS camera result or a 15 FPS inference result.
+
+## Release checks and remaining hardware checks
+
+The local runtime suite passes 175 integration checks and the new frame-handoff
+suite passes 18 checks. Python enrollment/build/event checks pass 23 tests.
+Request-policy cases and the real transport suite cover the HTTPS handoff
+regression. The preview transport suite exercises fallback, framing bounds,
+observable playback state and cancellation with substituted browser/camera
+boundaries. See Actions for the exact final-commit SDK and transport results.
+
+The EAP must still be installed and checked on the Q1728: save a setting, register
+an eligible capture, verify native playback, compare one-face inference metrics,
+and restart to check persistence. No physical-camera latency, CPU utilization,
+biometric error rate, native-video throughput or DLPU acceleration is certified
+by host tests. The optional model conversion and standalone Larod probe have
+separate limitations in [ARTPEC9_ACCELERATION.md](ARTPEC9_ACCELERATION.md).
+
+## Earlier version 0.2.1 startup fix — 2026-12-09
 
 User-provided Q1728 / AXIS OS 13.0.114 screenshots confirm that version 0.2.0
 installed and its static GUI opened, but the process repeatedly exited with

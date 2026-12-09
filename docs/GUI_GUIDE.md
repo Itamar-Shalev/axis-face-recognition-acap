@@ -23,6 +23,25 @@ The UI and inference run on the camera. No internet connection or external web
 assets are needed for the interface. An external endpoint is contacted only if
 you explicitly configure and enable an integration.
 
+## Smooth video and analyzed frames
+
+Version 0.2.2 opens a native H.264 stream from the camera's authenticated
+`/axis-cgi/media.cgi` endpoint. The initial request is 1280 × 720 at 25 FPS;
+1080p is selectable. This stream is independent of the face analyzer. The
+requested video rate is not a measured rate or a guarantee: the capture mode,
+other streams, network and browser determine the result. The player reports
+actual presented-frame FPS when the browser exposes that measurement.
+
+If H.264 cannot start or stalls, the interface tries a bounded native MJPEG
+fallback. It stops media connections when paused, hidden or on another page,
+and offers reconnect rather than creating an unlimited number of streams.
+
+Choose **Analyzed frames** for exact image/box/name/score alignment. That mode
+shows frames actually processed by the analyzer, so its update rate follows
+analysis throughput. Browser boxes are deliberately not drawn over unrelated
+native video frames. The camera's own native boxes, if present in the stream,
+still update at the analysis rate.
+
 ## First enrollment
 
 1. Open **Live overview**. Wait until the camera image and frame age are updating.
@@ -95,6 +114,36 @@ Changing settings or the gallery clears pending track confirmations. The app
 never treats an old positive match as a current positive result after current
 comparisons fail.
 
+## Performance settings
+
+| Setting | Initial value | Effect |
+| --- | --- | --- |
+| Requested analysis FPS | 15 | Source/analysis target, adjustable 1–15; not guaranteed achieved FPS |
+| OpenCV CPU threads | 4 | Parallel inference budget, adjustable 1–4 and bounded by available cores |
+| Detector longest edge | 640 | 320/480/640; smaller inputs reduce detector work but can miss smaller faces |
+| Identity faces per frame | 5 | Maximum SFace extractions per analyzed frame, adjustable 1–20 |
+
+Analysis always uses the full-source face and mapped landmarks for alignment,
+even when the detector operates on a smaller image. The source is a separate
+1280 × 720 RGB stream. A bounded latest-frame handoff drops superseded frames
+when inference is slower than capture; it does not queue seconds of stale work.
+
+The interface reports detector, recognition, preview and total timings, actual
+OpenCV threads, requested analysis rate and skipped capture frames. More threads
+or a higher request rate do not establish a faster result. Compare the measured
+FPS and timing with a face present, because SFace work is not incurred for an
+empty scene. Also check the camera's other analytics and recording workload.
+
+Start with 640 and four threads for the Q1728, then compare 480 if greater
+throughput is more important than detection of smaller faces. Keep recognition
+quality thresholds unchanged while comparing speed. Lowering quality thresholds
+or admitting blurred references is not a performance optimization.
+
+This EAP still uses the CPU models. The DLPU is not selected by increasing CPU
+threads or requested FPS. See the separate
+[ARTPEC-9 conversion and diagnostic work](ARTPEC9_ACCELERATION.md) for the
+remaining conversion, on-device compilation and recognition validation steps.
+
 ## History and capacity
 
 Set the maximum retention age from 1 to 90 days, capture count from 50 to 10,000,
@@ -133,8 +182,9 @@ After upgrading from 0.1, verify the new version independently:
 
 1. **Open and authentication:** administrator succeeds; a viewer cannot access
    app data or mutation endpoints.
-2. **Live alignment:** face boxes align after movement and reconnect; stale data
-   is labeled instead of appearing live.
+2. **Video:** check native playback and pause/reconnect; distinguish requested
+   video FPS from actual analysis FPS. In analyzed-frame mode, boxes align with
+   their image after movement/reconnect and stale data is labeled.
 3. **First enrollment:** select 2–3 usable captures, register one person and see
    the name on later current frames.
 4. **Unknown and quality:** test an unregistered person and poor/turned-away
@@ -147,8 +197,10 @@ After upgrading from 0.1, verify the new version independently:
    receiver gets a real face event with the expected event ID and score fields.
 8. **MQTT:** verify camera-reported status and an actual received message; API
    acceptance alone is insufficient.
-9. **Load:** check FPS, frame age, app log and storage over a representative
-   extended run with other installed analytics enabled.
+9. **Load:** compare the stage timings and actual FPS with zero, one and several
+   faces; check frame age, app log and storage over an extended run with other
+   installed analytics enabled. Changes to CPU/FPS settings must persist after
+   restart, and source frames must not accumulate in a delayed queue.
 
 A second ARTPEC-9 model needs the same acceptance steps. The app currently uses
 CPU models and has no liveness feature or established biometric error rates.
