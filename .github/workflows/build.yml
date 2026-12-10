@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check Python syntax
-        run: python3 -m compileall -q scripts tests
+        run: python3 -m compileall -q scripts tests tools/artpec9
       - name: Install native host test dependencies
         run: sudo apt-get update && sudo apt-get install -y libfcgi-dev libcurl4-openssl-dev libopencv-dev libglib2.0-dev
       - name: Check browser JavaScript syntax
@@ -55,6 +55,11 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_performance_utils.cpp -o /tmp/test_performance_utils
+          g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_yunet_tensor_decoder.cpp -o /tmp/test_yunet_tensor_decoder
+          g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp -Itests/fakes app/larod_model.cpp tests/test_larod_model.cpp -o /tmp/test_larod_model
+          g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/dlpu_process.cpp tests/test_dlpu_process.cpp -o /tmp/test_dlpu_process
+          g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp -Itests/fakes app/larod_model.cpp app/dlpu_worker.cpp app/dlpu_process.cpp tests/test_dlpu_worker.cpp -o /tmp/test_dlpu_worker
+          g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/dlpu_detector.cpp app/dlpu_process.cpp tests/test_dlpu_detector.cpp $(pkg-config --cflags --libs opencv4 glib-2.0) -o /tmp/test_dlpu_detector
           g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/lab_runtime.cpp tests/event_dispatch_stub.cpp tests/test_lab_runtime.cpp -o /tmp/test_lab_runtime
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_http_api_policy.cpp -lfcgi -o /tmp/test_http_api_policy
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp app/http_api.cpp tests/http_api_fixture.cpp -lfcgi -o /tmp/http_api_fixture
@@ -67,6 +72,11 @@ jobs:
           /tmp/test_detection_utils
           /tmp/test_identity_decision
           /tmp/test_performance_utils
+          /tmp/test_yunet_tensor_decoder
+          /tmp/test_larod_model
+          /tmp/test_dlpu_process
+          /tmp/test_dlpu_worker
+          /tmp/test_dlpu_detector
           /tmp/test_lab_runtime
           /tmp/test_http_api_policy
           python3 tests/test_http_api_transport.py /tmp/http_api_fixture
