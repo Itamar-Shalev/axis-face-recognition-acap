@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -20,6 +22,14 @@ else:
     from fetch_model import ensure_models
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_CONTRACT_SPEC = importlib.util.spec_from_file_location(
+    "face_lab_dlpu_contract", PROJECT_ROOT / "tools" / "artpec9" / "runtime_contract.py"
+)
+_CONTRACT_MODULE = importlib.util.module_from_spec(_CONTRACT_SPEC)
+_CONTRACT_SPEC.loader.exec_module(_CONTRACT_MODULE)
+MAX_DLPU_MODEL_BYTES = 4 * 1024 * 1024
+MAX_DLPU_METADATA_BYTES = 256 * 1024
+MAX_DLPU_CONTRACT_BYTES = 64 * 1024
 
 
 def valid_vendor_id(value: str) -> str:
@@ -34,8 +44,67 @@ def valid_vendor_id(value: str) -> str:
     return value
 
 
-def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vendor_name: str | None = None) -> None:
+def _candidate_file(path: Path, maximum: int) -> bytes:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size <= maximum:
+        raise ValueError(f"DLPU candidate file must be a bounded regular file: {path.name}")
+    with path.open("rb") as stream:
+        value = stream.read(maximum + 1)
+    if len(value) != metadata.st_size or len(value) > maximum:
+        raise ValueError(f"DLPU candidate changed while reading: {path.name}")
+    return value
+
+
+def _candidate_json(data: bytes) -> dict:
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate DLPU metadata key")
+            result[key] = value
+        return result
+    def finite_only(_value):
+        raise ValueError("Non-finite DLPU metadata")
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite_only)
+    if not isinstance(value, dict):
+        raise ValueError("DLPU metadata must be a JSON object")
+    return value
+
+
+def validate_dlpu_candidate(directory: Path) -> tuple[bytes, dict]:
+    """Validate only the three explicitly named local candidate files.
+
+    Real calibration and successful host checks permit a *device-validation*
+    candidate, not an assertion that the camera compiler or accuracy passed.
+    The returned immutable bytes avoid re-reading a changed model after hashing.
+    """
+    model = _candidate_file(directory / "yunet_candidate_int8.tflite", MAX_DLPU_MODEL_BYTES)
+    if len(model) < 16 or model[4:8] != b"TFL3":
+        raise ValueError("DLPU candidate is not a TFLite model (missing TFL3 header)")
+    root_offset = int.from_bytes(model[:4], "little")
+    if root_offset < 8 or root_offset % 4 or root_offset > len(model) - 4:
+        raise ValueError("DLPU candidate has an invalid TFLite root offset")
+    report = _candidate_json(_candidate_file(directory / "yunet_candidate_report.json", MAX_DLPU_METADATA_BYTES))
+    supplied_contract = _candidate_json(_candidate_file(directory / "yunet_runtime.json", MAX_DLPU_CONTRACT_BYTES))
+    try:
+        expected_contract = _CONTRACT_MODULE.build_yunet_runtime_contract(report)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid DLPU conversion report: {error}") from error
+    if expected_contract["calibration"]["kind"] != "representative_images":
+        raise ValueError("Synthetic calibration models are diagnostic-only and cannot be packaged")
+    if supplied_contract != expected_contract:
+        raise ValueError("DLPU runtime contract does not exactly match the conversion report")
+    if type(report.get("size_bytes")) is not int or report["size_bytes"] != len(model):
+        raise ValueError("DLPU model size does not match the conversion report")
+    if hashlib.sha256(model).hexdigest() != expected_contract["model_sha256"]:
+        raise ValueError("DLPU model SHA-256 does not match the conversion report")
+    return model, expected_contract
+
+
+def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vendor_name: str | None = None,
+                    dlpu_candidate_dir: Path | None = None) -> None:
     """Only public application inputs enter the Docker context."""
+    candidate = validate_dlpu_candidate(dlpu_candidate_dir) if dlpu_candidate_dir is not None else None
     app_destination = context / "app"
     app_destination.mkdir(parents=True)
     allowed_names = {"Makefile", "manifest.json", "LICENSE"}
@@ -72,6 +141,10 @@ def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vend
     model_destination.mkdir()
     for model in models.values():
         shutil.copy2(model, model_destination / model.name)
+    if candidate:
+        model_data, contract = candidate
+        (model_destination / "yunet_int8.tflite").write_bytes(model_data)
+        (model_destination / "yunet_runtime.json").write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
     shutil.copy2(PROJECT_ROOT / "Dockerfile", context / "Dockerfile")
 
 
@@ -89,6 +162,9 @@ def main() -> int:
              "can also be set in ACAP_VENDOR_ID",
     )
     parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "models")
+    parser.add_argument("--dlpu-candidate-dir", type=Path,
+                        help="optional local YuNet candidate directory: int8 TFLite, conversion report and runtime contract; "
+                             "requires at least 100 real calibration images and successful host checks")
     parser.add_argument("--vendor", default=os.environ.get("ACAP_VENDOR_NAME") or None,
                         help="exact vendor name shown by the ACAP signing service; default uses the project vendor")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "dist")
@@ -116,7 +192,11 @@ def main() -> int:
             temporary_path = Path(temporary)
             context = temporary_path / "context"
             context.mkdir()
-            prepare_context(context, args.vendor_id, models, args.vendor)
+            prepare_context(context, args.vendor_id, models, args.vendor, args.dlpu_candidate_dir)
+            if args.dlpu_candidate_dir:
+                print("Including a calibrated YuNet DLPU candidate. Camera compilation, accuracy and performance still require validation.")
+            else:
+                print("No DLPU candidate included: this package does not enable accelerated inference by itself; the CPU detector remains available.")
             run([
                 "docker", "build", "--platform=linux/amd64",
                 "--build-arg", f"BUILD_JOBS={args.jobs}",
