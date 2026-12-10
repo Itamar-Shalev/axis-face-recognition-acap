@@ -64,6 +64,14 @@
             <article class="metric"><span class="metric-label">Analysis speed</span><div><strong id="metric-fps">—</strong><span class="metric-unit">FPS</span></div><span class="metric-foot" id="metric-inference">Measured on the device</span></article>
           </div>
 
+          <article class="acceleration-strip" aria-label="Analysis processors">
+            <div><span>Face detection</span><strong id="live-detection-backend">Waiting for status</strong></div>
+            <div><span>Identity comparison</span><strong id="live-recognition-backend">Waiting for status</strong></div>
+            <span class="acceleration-badge muted" id="live-acceleration-badge" role="status">Awaiting processor status</span>
+            <a class="text-link" href="#settings">Processing settings <svg><use href="#i-arrow"/></svg></a>
+            <p class="acceleration-notice" id="live-acceleration-notice" role="status" hidden></p>
+          </article>
+
           <div class="live-grid">
             <article class="panel live-panel">
               <div class="panel-heading"><div class="heading-inline"><h2>Live camera</h2><span class="tiny-badge" id="stream-status">WAITING</span></div><label class="inline-toggle"><input id="pause-preview" type="checkbox"><span>Pause preview</span></label></div>
@@ -113,7 +121,23 @@
         <section class="view" id="view-settings" aria-label="Application settings" hidden>
           <div class="section-intro"><div><h2>Configure this camera</h2><p>Changes are saved on the device. Review recognition and delivery behavior after adjusting settings.</p></div><span class="unsaved-pill" id="unsaved-indicator" hidden>Unsaved changes</span></div>
           <form id="settings-form" class="settings-form">
-            <fieldset class="panel settings-panel"><legend>Processing performance</legend><p class="fieldset-description">Control CPU analysis independently of the live camera video. Requested analysis FPS is a ceiling; measured throughput depends on the scene and other camera applications.</p><div id="performance-fields" class="form-grid"></div><p class="performance-summary" id="performance-summary">Waiting for processing measurements.</p><p class="fieldset-description">This build runs face models on the CPU. The ARTPEC-9 DLPU is not active for these models.</p></fieldset>
+            <fieldset class="panel settings-panel"><legend>Processing performance</legend><p class="fieldset-description">Control analysis independently of the live camera video. Requested analysis FPS is a ceiling; measured throughput depends on the scene and other camera applications.</p>
+              <section class="acceleration-panel" aria-label="Current processing backends">
+                <div class="acceleration-heading"><h3>Current processors</h3><span class="acceleration-badge muted" id="acceleration-badge" role="status">Awaiting processor status</span></div>
+                <dl class="acceleration-metrics">
+                  <div><dt>Face detection</dt><dd id="detection-backend">Waiting for status</dd></div>
+                  <div><dt>Identity comparison</dt><dd id="recognition-backend">Waiting for status</dd></div>
+                  <div><dt>DLPU model preparation</dt><dd id="acceleration-load-time">Not measured</dd></div>
+                  <div><dt>Latest DLPU job</dt><dd id="acceleration-job-time">Not measured</dd></div>
+                </dl>
+                <div class="acceleration-model-info"><span>Detector model</span><strong id="acceleration-model">No DLPU model reported</strong><code id="acceleration-model-hash" hidden></code><small id="acceleration-calibration" hidden></small></div>
+                <p class="acceleration-notice" id="acceleration-notice" role="status" hidden></p>
+              </section>
+              <div id="performance-fields" class="form-grid"></div>
+              <p class="acceleration-choice-help" id="acceleration-choice-help" role="status" hidden></p>
+              <p class="performance-summary" id="performance-summary">Waiting for processing measurements.</p>
+              <p class="fieldset-description">DLPU acceleration applies to face detection. Identity comparison uses SFace on the CPU, preserving compatibility with registered people. The processor status above reports what is actually running.</p>
+            </fieldset>
             <fieldset class="panel settings-panel"><legend>Recognition</legend><p class="fieldset-description">Control which faces qualify and when an identity is accepted.</p><div id="recognition-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Clear face captures</legend><p class="fieldset-description">Only clear, evaluated faces are saved. The camera selects the best frame from a sequence of qualifying observations and suppresses repeat captures. Live detections still show quality feedback. Earlier history stays available until you delete it or it expires.</p><div id="capture-quality-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Capture history</legend><p class="fieldset-description">Bound the history kept on the camera. Registered references are managed separately.</p><div id="retention-fields" class="form-grid"></div></fieldset>
