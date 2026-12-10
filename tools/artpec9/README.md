@@ -1,7 +1,27 @@
-# Optional ARTPEC-9 model preparation
+# ARTPEC-9 model preparation for 0.3.0 development
 
-These tools prepare candidate TFLite models from the checksum-pinned public ONNX models. They are separate from the installed CPU application and its normal build requirements.
+`prepare_models.py` converts the checksum-pinned public ONNX models and runs host
+parity/inference checks. YuNet also emits the versioned `yunet_runtime.json`
+contract consumed by the application's real `a9-dlpu-tflite` detector path.
+SFace conversion remains an experiment; the installed recognizer stays on the CPU.
 
-See [the acceleration guide](../../docs/ARTPEC9_ACCELERATION.md) for reproduction commands, calibration requirements, measured host results and the remaining device validation. Synthetic smoke models are not suitable for recognition or enrollment.
+Use a separate Linux CPython 3.12 environment with `requirements.txt`. Collect
+100–200 representative full-scene camera images locally, then run:
 
-Keep calibration images and generated candidates in private local storage. Do not commit photographs, biometric templates or generated model binaries here.
+```bash
+.venv-artpec9/bin/python tools/artpec9/prepare_models.py \
+  --kind yunet --model models/face_detection_yunet_2023mar.onnx \
+  --calibration-dir private/calibration-scenes \
+  --output private/dlpu-candidate/yunet
+```
+
+Pass that output directory to `scripts/build.py --dlpu-candidate-dir`. The default
+CI build has no candidate and uses CPU fallback. Synthetic smoke artifacts are
+rejected by normal runtime and candidate packaging. A successful conversion
+still leaves camera compilation, held-out detection/landmark quality and
+performance unverified.
+
+See [the acceleration guide](../../docs/ARTPEC9_ACCELERATION.md) for the private
+Windows collector, Linux setup, signing, measurement and historical host results.
+Keep calibration images, generated candidates and biometric templates outside
+published Git files; only model/contract assets enter a candidate EAP.
