@@ -6,6 +6,7 @@
 #include "event_dispatch.hpp"
 #include "http_api.hpp"
 #include "performance_utils.hpp"
+#include "acceleration_status.hpp"
 #include "third_party/json.hpp"
 
 #include <memory>
@@ -52,8 +53,10 @@ public:
     void set_upload_processor(UploadProcessor processor);
     HttpResponse handle(const HttpRequest& request);
     std::vector<VisibleFace> publish_frame(std::vector<FaceSample> samples,
-        std::string jpeg, int width, int height, double inference_ms);
+        std::string jpeg, int width, int height, double inference_ms,
+        const PerformanceSample* performance = nullptr, const AccelerationStatus* acceleration = nullptr);
     void record_performance(const PerformanceSample& performance);
+    void record_acceleration(const AccelerationStatus& acceleration);
     void set_error(const std::string& error);
     void set_running(bool running);
     void reload_gallery();
