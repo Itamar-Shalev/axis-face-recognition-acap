@@ -1,4 +1,4 @@
-# Camera GUI guide — version 0.2.4
+# Camera GUI guide — version 0.3.0 development
 
 ## Open the application
 
@@ -184,9 +184,10 @@ comparisons fail.
 
 | Setting | Initial value | Effect |
 | --- | --- | --- |
+| Face detection processor | Auto · DLPU with CPU fallback | Try a packaged calibrated ARTPEC-9 detector; keep CPU detection available when it cannot run |
 | Requested analysis FPS | 15 | Source/analysis target, adjustable 1–15; not guaranteed achieved FPS |
 | OpenCV CPU threads | 4 | Parallel inference budget, adjustable 1–4 and bounded by available cores |
-| Detector longest edge | 640 | 320/480/640; smaller inputs reduce detector work but can miss smaller faces |
+| CPU detector input size | 640 | 320/480/640; affects only CPU detection; DLPU uses fixed 640 × 384 with padding |
 | Identity faces per frame | 5 | Maximum SFace extractions per analyzed frame, adjustable 1–20 |
 
 Analysis always uses the full-source face and mapped landmarks for alignment,
@@ -205,10 +206,39 @@ throughput is more important than detection of smaller faces. Keep recognition
 quality thresholds unchanged while comparing speed. Lowering quality thresholds
 or admitting blurred references is not a performance optimization.
 
-This EAP still uses the CPU models. The DLPU is not selected by increasing CPU
-threads or requested FPS. See the separate
-[ARTPEC-9 conversion and diagnostic work](ARTPEC9_ACCELERATION.md) for the
-remaining conversion, on-device compilation and recognition validation steps.
+### Detector processor and readiness
+
+The processor status panel reports the detector and recognizer separately.
+SFace identity extraction stays on the CPU in 0.3.0, including when face
+detection runs on the DLPU. Registered people, portraits and reference embeddings
+retain their existing format.
+
+| Selection / status | Behavior |
+| --- | --- |
+| **CPU** | Use the existing OpenCV detector; useful for a comparable baseline |
+| **Auto · DLPU with CPU fallback** | Try the packaged calibrated detector; continue CPU detection while preparing it, or after a load/job failure |
+| **DLPU required** | Analyze only with the DLPU; missing/failed acceleration pauses analysis until you select Auto/CPU or correct the candidate |
+| **Preparing DLPU** | First camera compilation can take minutes; a loaded model alone does not mean inference succeeded |
+| **DLPU active** | A real `a9-dlpu-tflite` job and its decoded outputs have succeeded |
+| **CPU fallback / DLPU unavailable** | Read the reported reason; CPU fallback is never presented as accelerated detection |
+
+**The default 0.3.0 development package contains no calibrated DLPU candidate.**
+Its Auto setting therefore reports CPU fallback. Increasing FPS or CPU threads
+does not convert an ONNX model or activate the accelerator. A candidate must be
+prepared with real representative images and included in a new package.
+
+The accelerator worker has a five-minute load deadline and a three-second job
+deadline. Ordinary worker/service stalls are contained; native video and the
+API remain usable. After a failure, select CPU and then Auto to retry, or remain
+on CPU while investigating the App log. Avoid repeatedly retrying a model the
+camera compiler rejects. If **DLPU required** paused analytics, selecting Auto
+or CPU resumes the CPU path.
+
+Use the displayed preparation time, latest DLPU job and whole-detector time for
+different measurements: the detector stage also includes resize, quantization,
+interprocess transfer and postprocessing. None of these is a DLPU-utilization
+percentage. See [the acceleration guide](ARTPEC9_ACCELERATION.md) for calibration,
+installation and repeatable measurement steps.
 
 ## History and capacity
 
@@ -268,5 +298,7 @@ After upgrading from 0.1, verify the new version independently:
    installed analytics enabled. Changes to CPU/FPS settings must persist after
    restart, and source frames must not accumulate in a delayed queue.
 
-A second ARTPEC-9 model needs the same acceptance steps. The app currently uses
-CPU models and has no liveness feature or established biometric error rates.
+A second ARTPEC-9 model needs the same acceptance steps. The user confirmed the
+signed CPU release 0.2.4 works on Q1728, P3288-LVE and Q6355-LE with OS 13.0.114;
+that report does not validate a new accelerated build. The app has no liveness
+feature or established biometric error rates.

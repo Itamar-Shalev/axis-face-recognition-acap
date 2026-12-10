@@ -6,6 +6,12 @@ captured faces, webhook tokens, camera addresses or device ownership keys.
 Each new camera starts with its own settings and gallery; enroll through its GUI
 or deliberately import a private gallery backup.
 
+The signed [0.2.4 release](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.2.4)
+is the user-confirmed CPU baseline on Q1728, P3288-LVE and Q6355-LE with OS
+13.0.114. Version 0.3.0 is a DLPU development branch: its default package contains
+no calibrated accelerated detector and runs the CPU fallback. A new candidate
+must complete its own hardware acceptance; signing does not change that status.
+
 ## Two installation paths
 
 | Package | Required on the receiving camera | Intended use |
@@ -69,6 +75,37 @@ that checksum alongside the signed release. Retain source version, SDK version,
 model checksums and validation results with the release so the binary's origin
 and tested compatibility can be traced.
 
+### Which changes require signing again?
+
+Sign **each newly built or changed EAP** intended for normal AXIS OS 13
+installation. Adding a calibrated model, changing code or rebuilding a release
+creates a new package; its previous signature cannot be transferred. The same
+unchanged signed EAP can be installed on compatible cameras without signing it
+again for every device. Editing settings, people, groups or the private gallery
+at runtime does not change the package and requires no new signature.
+
+Keep the established application name and vendor identity when producing an
+upgrade. Use the AXIS account whose vendor information matches the manifest;
+another email/account may have a different vendor identity. GitHub can build and
+publish artifacts, but this project has no automated signing integration with
+the AXIS service. Development iterations can use appropriately authorized
+Developer Mode cameras until the final EAP is ready for signing.
+
+## Building a DLPU candidate package
+
+Follow [the local calibration workflow](ARTPEC9_ACCELERATION.md), then build:
+
+```bash
+python3 scripts/build.py --vendor-id YOUR_VENDOR_ID --vendor "Exact portal vendor name" \
+  --dlpu-candidate-dir private/dlpu-candidate/yunet
+```
+
+Only `yunet_int8.tflite` and its versioned `yunet_runtime.json` enter the package.
+The build verifies size, SHA-256, report/contract consistency and real calibration;
+it rejects diagnostic synthetic candidates. It never recursively copies that
+directory or calibration images. The ordinary GitHub Actions package job has no
+such candidate and must not be published as a measured DLPU release.
+
 ## Compatibility is more than the processor name
 
 ARTPEC-9 uses `aarch64`, but an installable application also needs the target
@@ -78,8 +115,10 @@ software compatibility separately in its
 
 This build targets ACAP Native SDK 13 and AXIS OS **13.0.114 or later within major
 version 13**, as declared by its manifest. It uses the camera's video capture,
-overlay, AXIS Event, HTTP and networking facilities. It performs OpenCV inference
-on the **CPU**; ARTPEC-9's DLPU does not automatically accelerate these ONNX models.
+overlay, AXIS Event, HTTP and networking facilities. Version 0.3.0 also links
+Larod and requests the optional DLPU resource. A compatible packaged TFLite
+candidate can run YuNet on `a9-dlpu-tflite`; SFace remains on the CPU. The presence
+of ARTPEC-9 hardware or the resource declaration alone does not activate that path.
 
 The same correctly signed `aarch64` EAP is the intended distribution artifact
 for compatible ARTPEC-9 cameras. Do not advertise every ARTPEC-9 model as validated
