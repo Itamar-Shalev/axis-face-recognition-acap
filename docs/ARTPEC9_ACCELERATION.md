@@ -66,6 +66,19 @@ not saved. The output folder must be empty. Fresh full-frame JPEGs are saved
 locally, duplicate images are skipped and an aggregate collection report is
 written. The tool does not upload images or add them to GitHub.
 
+The collector and measurement tool support both Basic and Digest authentication
+over HTTPS, responding to the camera's authentication challenge. This includes
+Basic-only cameras using the
+[AXIS OS 13 default authentication policy](https://help.axis.com/en-us/axis-os-hardening-guide).
+Use a local camera administrator account. A failed run can still leave a
+`collection_report.json`, so choose a new output folder before retrying.
+
+For a fresh folder on each Windows run:
+
+```powershell
+py .\scripts\collect_calibration.py --camera https://CAMERA_ADDRESS --username CAMERA_ADMIN --output ".\private\calibration-$(Get-Date -Format yyyyMMdd-HHmmss)" --count 150
+```
+
 TLS certificates are verified by default. For a camera certificate issued by a
 private CA, add `--ca-file PATH_TO_CA.pem`. For an explicitly trusted laboratory
 camera with a known self-signed certificate, `--insecure` is an opt-in exception;
