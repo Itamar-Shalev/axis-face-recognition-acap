@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Prepare a private YuNet DLPU candidate using local Docker Desktop.
+"""Prepare a private YuNet DLPU candidate using Docker or explicit native Python.
 
-The host needs only Python and a local Linux-container Docker engine. Dependencies
+By default, the host needs Python and a local Linux-container Docker engine. Dependencies
 are installed in a public-input-only image; conversion runs without networking.
 The resolved Docker CLI directory is added only to child-process PATH values.
 Container startup and status checks use bounded calls without streaming attach/wait.
+--native uses a separate local CPython 3.12 environment and leaves system packages alone.
 """
 
 from __future__ import annotations
@@ -49,6 +50,12 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 COPY prepare_models.py runtime_contract.py ./
 ENTRYPOINT ["python", "/opt/face-lab-tools/prepare_models.py"]
 """
+PYTHON_PROBE = (
+    "import json,platform,struct,sys,sysconfig; "
+    "print(json.dumps({'executable':sys.executable,'version':list(sys.version_info[:2]),"
+    "'implementation':platform.python_implementation(),'bits':struct.calcsize('P')*8,"
+    "'platform':sysconfig.get_platform(),'prefix':sys.prefix,'base_prefix':sys.base_prefix}))"
+)
 
 
 def _is_link(path: Path) -> bool:
@@ -339,20 +346,128 @@ def run_conversion(command: list[str]) -> str:
         raise
 
 
+def native_environment() -> dict[str, str]:
+    """Keep native preparation isolated without changing the user's environment."""
+    environment = os.environ.copy()
+    for variable in ("PYLAUNCHER_ALLOW_INSTALL", "PYLAUNCHER_ALWAYS_INSTALL", "PYTHONHOME", "PYTHONPATH"):
+        environment.pop(variable, None)
+    environment.update(PYTHON_MANAGER_AUTOMATIC_INSTALL="false", PYTHONNOUSERSITE="1",
+                       PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1", PIP_CONFIG_FILE=os.devnull)
+    return environment
+
+
+def _python_info(command: list[str]) -> dict:
+    result = subprocess.run(command + ["-I", "-c", PYTHON_PROBE], check=True,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            timeout=15, env=native_environment())
+    info = json.loads(result.stdout)
+    if (not isinstance(info, dict) or info.get("version") != [3, 12]
+            or info.get("implementation") != "CPython" or info.get("bits") != 64
+            or (sys.platform == "win32" and info.get("platform") != "win-amd64")):
+        raise ValueError("The selected interpreter is not 64-bit CPython 3.12.")
+    return info
+
+
+def find_native_python(requested: Path | None = None) -> str:
+    """Select an already installed 64-bit CPython 3.12; never install a runtime."""
+    if requested is not None:
+        candidates = [[str(Path(requested).expanduser().absolute())]]
+    else:
+        candidates = [[sys.executable]]
+        launcher = shutil.which("py")
+        if launcher:
+            candidates.append([launcher, "-3.12"])
+    for command in candidates:
+        try:
+            info = _python_info(command)
+            executable = Path(info["executable"])
+            if executable.is_file():
+                return str(executable)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            continue
+    raise RuntimeError("Native preparation requires an installed 64-bit Python 3.12. "
+                       "Install the Python 3.12 x64 runtime from python.org, reopen PowerShell, "
+                       "then retry with --native. If it is installed elsewhere, use --native --python312 PATH_TO_PYTHON_EXE. "
+                       "No Python runtime was installed automatically.")
+
+
+def _run_native_step(command: list[str], phase: str, timeout: int) -> None:
+    """Stream both output channels, report progress, and stop only this child."""
+    print(f"{phase}...", flush=True)
+    began = time.monotonic()
+    process = subprocess.Popen(command, env=native_environment())
+    try:
+        while True:
+            remaining = timeout - (time.monotonic() - began)
+            if remaining <= 0:
+                raise RuntimeError(f"{phase} exceeded its {timeout // 60}-minute limit.")
+            try:
+                code = process.wait(timeout=min(PROGRESS_INTERVAL_SECONDS, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                print(f"{phase}: still running ({int(time.monotonic() - began)} seconds).", flush=True)
+        if code != 0:
+            raise RuntimeError(f"{phase} failed with exit code {code}. Read the error above; no candidate has been accepted.")
+    except (Exception, KeyboardInterrupt):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        raise
+
+
+def prepare_native_environment(project_root: Path, requested: Path | None = None) -> Path:
+    """Install the unchanged conversion requirements only in a dedicated venv."""
+    python = find_native_python(requested)
+    print(f"Using native Python 3.12: {python}", flush=True)
+    requirements = _plain_path(Path(project_root) / "tools/artpec9/requirements.txt")
+    digest = hashlib.sha256(requirements.read_bytes()).hexdigest()[:16]
+    cache_root = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path.home() / ".cache"
+    environment = _plain_path(cache_root / "AxisFaceLab" / ("converter-py312-" + digest))
+    environment.parent.mkdir(parents=True, exist_ok=True)
+    _run_native_step([python, "-I", "-m", "venv", str(environment)], "Preparing the isolated Python environment", 5 * 60)
+    virtual_python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    info = _python_info([str(virtual_python)])
+    configuration = (environment / "pyvenv.cfg").read_text(encoding="utf-8")
+    settings = dict(line.split("=", 1) for line in configuration.splitlines() if "=" in line)
+    settings = {key.strip().lower(): value.strip().lower() for key, value in settings.items()}
+    if (Path(info["prefix"]).resolve() != environment.resolve()
+            or Path(info["prefix"]).resolve() == Path(info["base_prefix"]).resolve()
+            or settings.get("include-system-site-packages") != "false"):
+        raise RuntimeError("The native preparation environment is not an isolated virtual environment. Dependencies were not installed.")
+    print(f"Native preparation environment: {environment}", flush=True)
+    _run_native_step([str(virtual_python), "-I", "-m", "pip", "--isolated", "--require-virtualenv",
+                      "--disable-pip-version-check", "install", "--no-input", "--only-binary=:all:",
+                      "-r", str(requirements)], "Installing pinned conversion dependencies", 60 * 60)
+    return virtual_python
+
+
+def run_native_conversion(command: list[str]) -> None:
+    """Run the existing converter locally; it reads images and does not upload them."""
+    _run_native_step(command, "Native model conversion", CONVERSION_TIMEOUT_SECONDS)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibration-dir", type=Path,
                         help="local image folder; default: newest completed collection under project private/")
     parser.add_argument("--output-dir", type=Path,
                         help="new candidate folder; default: a unique folder under private/dlpu-candidate/")
+    parser.add_argument("--native", action="store_true",
+                        help="use an isolated local Python 3.12 environment instead of Docker")
+    parser.add_argument("--python312", type=Path,
+                        help="existing 64-bit Python 3.12 executable (requires --native)")
     args = parser.parse_args(argv)
+    if args.python312 is not None and not args.native:
+        parser.error("--python312 requires --native")
     try:
         calibration = select_calibration(PROJECT_ROOT, args.calibration_dir)
         count = validate_images(calibration)
         print(f"Selected calibration folder: {calibration}", flush=True)
         print(f"Found {count} images with at least 100 distinct files. Scene variety still needs review.", flush=True)
-        docker = check_docker()
-        print(f"Using Docker CLI: {docker}", flush=True)
         requested_output = args.output_dir
         if requested_output is None:
             name = "yunet-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
@@ -360,28 +475,43 @@ def main(argv: list[str] | None = None) -> int:
         elif not requested_output.is_absolute():
             requested_output = PROJECT_ROOT / requested_output
         output = validate_output(requested_output, calibration)
+        if args.native:
+            native_python = prepare_native_environment(PROJECT_ROOT, args.python312)
+        else:
+            docker = check_docker()
+            print(f"Using Docker CLI: {docker}", flush=True)
         models = _plain_path(PROJECT_ROOT / "models")
         _plain_path(models / MODEL_FILENAME)
         model = _plain_path(ensure_model(models, "yunet"))
-        with tempfile.TemporaryDirectory(prefix="face-lab-converter-") as temporary:
-            context = Path(temporary) / "context"
-            tag = create_context(context, PROJECT_ROOT)
-            print("Preparing the cached Linux Python 3.12 converter image. The first build downloads dependencies.", flush=True)
-            subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", tag, str(context)],
-                           check=True, env=docker_environment(docker), timeout=60 * 60)
+        if not args.native:
+            with tempfile.TemporaryDirectory(prefix="face-lab-converter-") as temporary:
+                context = Path(temporary) / "context"
+                tag = create_context(context, PROJECT_ROOT)
+                print("Preparing the cached Linux Python 3.12 converter image. The first build downloads dependencies.", flush=True)
+                subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", tag, str(context)],
+                               check=True, env=docker_environment(docker), timeout=60 * 60)
         output = validate_output(output, calibration)
         output.mkdir(parents=True, exist_ok=False)
-        print("Converting locally with networking disabled; calibration images are read-only.", flush=True)
-        command = conversion_command(tag, model, calibration, output)
-        command[0] = docker
-        container_id = run_conversion(command)
+        container_id = None
+        if args.native:
+            print("Converting the local calibration images. The converter does not upload images.", flush=True)
+            run_native_conversion([str(native_python), str(PROJECT_ROOT / "tools/artpec9/prepare_models.py"),
+                                   "--kind", "yunet", "--model", str(model),
+                                   "--calibration-dir", str(calibration), "--output", str(output)])
+        else:
+            print("Converting locally with networking disabled; calibration images are read-only.", flush=True)
+            command = conversion_command(tag, model, calibration, output)
+            command[0] = docker
+            container_id = run_conversion(command)
         try:
             validate_dlpu_candidate(output)
         except (Exception, KeyboardInterrupt):
-            print(f"Candidate validation did not complete. Container retained: {container_id}. Output: {output}",
+            detail = f" Container retained: {container_id}." if container_id else ""
+            print(f"Candidate validation did not complete.{detail} Output: {output}",
                   file=sys.stderr, flush=True)
             raise
-        remove_completed_container(docker, container_id)
+        if container_id:
+            remove_completed_container(docker, container_id)
         print(f"DLPU candidate preparation complete: {output}", flush=True)
         print("Created yunet_candidate_int8.tflite, yunet_candidate_report.json and yunet_runtime.json.", flush=True)
         print("Host conversion checks passed. Camera DLPU loading, accuracy and performance are not yet verified.", flush=True)
@@ -390,9 +520,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Preparation interrupted. Existing photos were not changed; any partial output remains in its new folder.", file=sys.stderr)
         return 130
     except subprocess.CalledProcessError as error:
-        print(f"Preparation failed: Docker exited with code {error.returncode}. Check the error lines above. No candidate has been accepted.", file=sys.stderr)
+        print(f"Preparation failed: a preparation process exited with code {error.returncode}. Check the error lines above. No candidate has been accepted.", file=sys.stderr)
     except subprocess.TimeoutExpired:
-        print("Preparation failed: the Docker image build exceeded its one-hour limit. No candidate has been accepted.", file=sys.stderr)
+        print("Preparation failed: a preparation process exceeded its time limit. No candidate has been accepted.", file=sys.stderr)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Preparation failed: {error}", file=sys.stderr)
     return 1
