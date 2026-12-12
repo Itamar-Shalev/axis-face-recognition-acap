@@ -86,19 +86,24 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "redirect_blocked")
             self.assertNotIn("private-value", str(caught.exception))
 
-    def test_authentication_is_digest_scoped_and_tls_verifies_by_default(self):
+    def test_authentication_is_scoped_and_tls_verifies_by_default(self):
+        for username in ("", "user:password", "user\n", "x" * 129):
+            with self.subTest(username=username), self.assertRaises(ValueError):
+                collection.CameraClient("https://camera.example", username, "private-value")
         with mock.patch.object(urllib.request, "build_opener") as build:
             collection.CameraClient("https://camera.example", "test-user", "private-value")
         handlers = build.call_args.args
         digest = next(item for item in handlers if isinstance(item, urllib.request.HTTPDigestAuthHandler))
+        basic = next(item for item in handlers if isinstance(item, urllib.request.HTTPBasicAuthHandler))
         tls = next(item for item in handlers if isinstance(item, urllib.request.HTTPSHandler))
         proxy = next(item for item in handlers if isinstance(item, urllib.request.ProxyHandler))
         self.assertEqual(proxy.proxies, {})
         self.assertEqual(tls._context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(tls._context.check_hostname)
-        self.assertFalse(any(isinstance(item, urllib.request.HTTPBasicAuthHandler) for item in handlers))
-        self.assertEqual(digest.passwd.find_user_password(None, "https://camera.example/local/face_recognition/api.cgi"), ("test-user", "private-value"))
-        self.assertEqual(digest.passwd.find_user_password(None, "https://elsewhere.example/"), (None, None))
+        for handler in (digest, basic):
+            self.assertEqual(handler.passwd.find_user_password(None, "https://camera.example/local/face_recognition/api.cgi"), ("test-user", "private-value"))
+            self.assertEqual(handler.passwd.find_user_password(None, "https://elsewhere.example/"), (None, None))
+            self.assertEqual(handler.passwd.find_user_password(None, "https://camera.example/axis-cgi/"), (None, None))
         with mock.patch.object(urllib.request, "build_opener") as build:
             collection.CameraClient("https://camera.example", "test-user", "private-value", insecure=True)
         tls = next(item for item in build.call_args.args if isinstance(item, urllib.request.HTTPSHandler))
@@ -119,7 +124,7 @@ class CalibrationTests(unittest.TestCase):
         for _, method, timeout, headers in calls:
             self.assertEqual(method, "GET")
             self.assertEqual(timeout, 10)
-            self.assertNotIn("Authorization", headers, "Digest is challenge-based, not a preemptive credential header")
+            self.assertNotIn("Authorization", headers, "Authentication is challenge-based, not a preemptive credential header")
         for operation in ("gallery", "person_delete", "settings", "https://other.example"):
             with self.assertRaises(ValueError):
                 client._get(operation)
@@ -146,6 +151,7 @@ class CalibrationTests(unittest.TestCase):
     def test_authentication_and_certificate_errors_do_not_echo_body_or_secrets(self):
         client = collection.CameraClient("https://camera.example", "test", "private-value")
         errors = [urllib.error.HTTPError("https://camera.example", 401, "private-value", {}, io.BytesIO(b"private-value")),
+                  urllib.error.HTTPError("https://camera.example", 403, "private-value", {}, io.BytesIO(b"private-value")),
                   urllib.error.URLError(ssl.SSLCertVerificationError(1, "private-value"))]
         for error in errors:
             client.opener = mock.Mock(open=mock.Mock(side_effect=error))
