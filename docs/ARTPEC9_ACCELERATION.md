@@ -141,6 +141,22 @@ and the source model mounted read-only, and a separate writable output directory
 Only a local Linux Docker engine is accepted. No calibration images, camera
 credentials or identity gallery enter the image build context.
 
+The launcher creates the conversion container, starts it, and polls its state
+with separate bounded Docker calls. It does not attach the terminal or register
+a Docker wait stream before starting the container. Progress messages identify
+the current step and periodically confirm that conversion is still running;
+the converter's final log is printed after it exits. A successful container exit
+is followed by the existing model/report/contract checks before success is
+reported.
+
+If a Docker control call times out, the launcher reports the failed step and
+the container identifier instead of waiting indefinitely. Failed or interrupted
+containers are retained for diagnosis, and an interruption attempts a bounded
+stop of only this conversion container. Successful containers are removed after
+candidate validation. Existing photographs and output directories are preserved;
+each retry uses a fresh candidate directory. A completed container build alone
+does not establish that conversion has started or succeeded.
+
 The first run downloads the Python container and pinned dependencies. Keep
 Docker Desktop running. Successful conversion prints `DLPU candidate preparation
 complete` and an exact output path under `private/dlpu-candidate/`. A new directory
