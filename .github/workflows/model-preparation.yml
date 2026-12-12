@@ -38,7 +38,12 @@ jobs:
 
           from scripts.build import validate_dlpu_candidate
           from scripts.fetch_model import ensure_model
-          from scripts.prepare_dlpu import check_docker, create_context
+          from scripts.prepare_dlpu import (
+              check_docker,
+              create_context,
+              remove_completed_container,
+              run_conversion,
+          )
 
           prep_root = Path.cwd()
           docker = check_docker()
@@ -50,14 +55,14 @@ jobs:
               model = ensure_model(scratch / "public-model", "yunet")
               output = scratch / "diagnostic-output"
               output.mkdir()
-              subprocess.run([
-                  docker, "run", "--rm", "--platform", "linux/amd64", "--network", "none",
+              container_id = run_conversion([
+                  docker, "create", "--pull=never", "--platform", "linux/amd64", "--network", "none",
                   "--mount", f"type=bind,source={model},target=/model/yunet.onnx,readonly",
                   "--mount", f"type=bind,source={output},target=/output",
                   "--workdir", "/output", image_tag,
                   "--kind", "yunet", "--model", "/model/yunet.onnx",
                   "--synthetic-calibration-smoke-only", "--output", "/output",
-              ], check=True)
+              ])
               report = json.loads((output / "yunet_candidate_report.json").read_text())
               if (report["status"] != "synthetic_compile_smoke_only"
                       or report["host_int8_inference_verified"] is not True
@@ -71,5 +76,6 @@ jobs:
                       raise
               else:
                   raise RuntimeError("A synthetic diagnostic model must not be accepted for packaging")
+              remove_completed_container(docker, container_id)
               print("Conversion container passed. Synthetic outputs are discarded; no device inference or face accuracy is claimed.")
           PY
