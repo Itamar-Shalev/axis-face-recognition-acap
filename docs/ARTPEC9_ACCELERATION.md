@@ -165,6 +165,47 @@ successful candidate. The launcher validates the resulting model/report/contract
 using the same checks as the package builder. Camera compilation, accuracy and
 speed remain unverified at this point.
 
+### Windows: native Python 3.12 alternative
+
+If Docker Desktop can build the image but cannot start even a simple container,
+the converter can also run directly in a separate Windows Python environment:
+
+```powershell
+py .\scripts\prepare_dlpu.py --native
+```
+
+This option needs **64-bit CPython 3.12** installed on the same computer. Check
+with `py -3.12 --version`. Keep other Python installations; Python 3.14 cannot
+host the pinned TensorFlow 2.19 conversion environment. An official Windows
+installer is available on the
+[Python 3.12.10 release page](https://www.python.org/downloads/release/python-31210/).
+Choose **Windows installer (64-bit)**. If the Python launcher cannot find an
+existing installation, pass its executable explicitly:
+
+```powershell
+py .\scripts\prepare_dlpu.py --native --python312 "C:\path\to\Python312\python.exe"
+```
+
+The launcher creates an isolated, reusable conversion environment under
+`%LOCALAPPDATA%\AxisFaceLab` using the exact existing dependency versions in
+`tools/artpec9/requirements.txt`. It installs those dependencies only in that
+environment, calls its interpreter directly, and does not require activation or
+a PowerShell execution-policy change. The first run downloads dependencies;
+conversion then uses the existing local calibration folder and source model.
+The converter performs no network operations or uploads, although native
+execution does not provide Docker's operating-system network isolation.
+
+Folder selection, duplicate checks, fresh output directories and final
+model/report/contract validation are shared with the Docker path. It does not
+collect another set of images or modify the existing gallery. Success still
+means host preparation only; on-camera DLPU loading, accuracy and performance
+must be measured separately. The optional Windows path is exercised in CI with
+synthetic diagnostic inputs, which are rejected for packaging and never published.
+
+This alternative replaces the **model conversion** step. The ACAP package build
+below still uses Docker to build the SDK image, create a stopped container and
+copy out the package; it does not start that container.
+
 ### Linux: existing conversion environment
 
 The converter was exercised with Linux CPython 3.12. Use a separate environment;
