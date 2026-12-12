@@ -2,7 +2,7 @@ PROG = face_recognition
 SOURCES = $(wildcard *.cpp)
 OBJECTS = $(SOURCES:.cpp=.o)
 
-PKGS = vdostream bbox glib-2.0 gio-2.0 fcgi axevent libcurl
+PKGS = vdostream bbox glib-2.0 gio-2.0 fcgi axevent libcurl liblarod
 CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
 CPPFLAGS += -I$(SDKTARGETSYSROOT)/usr/include/opencv4
 CXXFLAGS += -O2 -pipe -std=c++17 -Wall -Wextra -Wformat=2 -pthread

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Itamar Shalev
-// On-camera YuNet + SFace inference. Both models run on the CPU in this version.
+// On-camera YuNet detection with supervised ARTPEC-9 DLPU and CPU fallback.
+// SFace remains on the CPU to preserve the installed gallery contract.
 #include "detection_utils.hpp"
 #include "recognition.hpp"
 #include "lab_runtime.hpp"
 #include "face_quality.hpp"
 #include "photo_enrollment.hpp"
+#include "dlpu_detector.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/dnn.hpp>
@@ -249,7 +251,7 @@ struct StopStream {
 };
 
 void help() {
-    std::cout << "Face Recognition Lab (CPU)\n"
+    std::cout << "Face Recognition Lab (ARTPEC-9 DLPU / CPU)\n"
         "Usage: face_recognition [detector.onnx] [options]\n"
         "  --fps 1..15                Legacy option; set analysis rate in GUI\n"
         "  --score 0.1..1             Legacy initial score; GUI settings take precedence\n"
@@ -302,6 +304,9 @@ int run(const facelab::Config& config) {
     face_lab::HttpApi api([&runtime](const face_lab::HttpRequest& request) { return runtime.handle(request); });
     if (!api.start(startup_error)) throw std::runtime_error("Cannot start application API: " + startup_error);
     if (!running) return EXIT_SUCCESS;
+    face_lab::DlpuDetector dlpu;
+    dlpu.update(initial_options.at("detector_backend").get<std::string>());
+    runtime.record_acceleration(dlpu.status());
 
     Error error;
     Object<VdoMap> settings(vdo_map_new());
@@ -340,7 +345,7 @@ int run(const facelab::Config& config) {
     StopStream stop{stream.get()};
     // Destruction joins this producer before StopStream stops/frees VDO.
     CaptureProducer capture(stream.get(), fd, width, height, pitch, initial_fps);
-    syslog(LOG_INFO, "Face Recognition Lab 0.2.4: RGB %ux%u pitch=%u, detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
+    syslog(LOG_INFO, "Face Recognition Lab 0.3.0: RGB %ux%u pitch=%u, CPU detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
         width, height, pitch, detector_size.width, detector_size.height, cpu_threads, initial_fps);
     auto last_frame = Clock::now();
     auto last_report = last_frame;
@@ -359,6 +364,8 @@ int run(const facelab::Config& config) {
             events.set_presence(false);
         }
         const auto options = runtime.settings();
+        dlpu.update(options.at("detector_backend").get<std::string>());
+        runtime.record_acceleration(dlpu.status());
         const int requested_fps = options.at("analysis_fps").get<int>();
         capture.request_fps(requested_fps);
         auto frame = capture.take();
@@ -388,10 +395,15 @@ int run(const facelab::Config& config) {
         performance.cpu_threads = cpu_threads;
         performance.detector_width = std::max(detector_size.width, detector_size.height);
         const auto detector_begin = Clock::now();
-        detector->setScoreThreshold(options.at("detection_threshold").get<float>());
-        cv::resize(bgr, detection_image, detector_size, 0, 0, cv::INTER_AREA);
         cv::Mat detections;
-        detector->detect(detection_image, detections);
+        const bool accelerated = dlpu.detect(bgr, options.at("detection_threshold").get<float>(), config.nms, config.top_k, detections);
+        if (!accelerated && dlpu.cpu_allowed()) {
+            detector->setScoreThreshold(options.at("detection_threshold").get<float>());
+            cv::resize(bgr, detection_image, detector_size, 0, 0, cv::INTER_AREA);
+            detector->detect(detection_image, detections);
+        }
+        if (accelerated) performance.detector_width = face_lab::yunet::kWidth;
+        performance.detector_backend = dlpu.status().detector_backend;
         performance.detector_ms = std::chrono::duration<double, std::milli>(Clock::now() - detector_begin).count();
         const auto recognition_begin = Clock::now();
         std::vector<Observation> observations;
@@ -400,8 +412,9 @@ int run(const facelab::Config& config) {
                 throw std::runtime_error("Unexpected YuNet output shape");
             // Map boxes and all five landmarks independently with the actual
             // X/Y resize ratios. SFace alignment uses the original 720p image.
-            const float sx = static_cast<float>(width) / detector_size.width;
-            const float sy = static_cast<float>(height) / detector_size.height;
+            // The quantized decoder already returned source-image coordinates.
+            const float sx = accelerated ? 1.0F : static_cast<float>(width) / detector_size.width;
+            const float sy = accelerated ? 1.0F : static_cast<float>(height) / detector_size.height;
             for (int row = 0; row < detections.rows; ++row) {
                 auto* p = detections.ptr<float>(row);
                 if (!cv::checkRange(detections.row(row), true, nullptr)) continue;
@@ -443,7 +456,10 @@ int run(const facelab::Config& config) {
         performance.preview_ms = std::chrono::duration<double, std::milli>(Clock::now() - preview_begin).count();
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         inference_lock.unlock();
-        const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, elapsed);
+        performance.total_ms = elapsed;
+        performance.skipped_capture_frames = capture.skipped();
+        const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, elapsed,
+                                                  &performance, &dlpu.status());
         boxes.draw(visible);
         const auto now = Clock::now();
         performance.total_ms = std::chrono::duration<double, std::milli>(now - begin).count();
@@ -454,8 +470,8 @@ int run(const facelab::Config& config) {
         ++processed;
         const double seconds = std::chrono::duration<double>(now - last_report).count();
         if (seconds >= 5) {
-            syslog(LOG_INFO, "CPU %.2f processed_fps, %.1f ms mean frame, threads=%d, detector=%d, faces=%zu, identity_checks=%zu, skipped=%llu; details in app GUI",
-                processed / seconds, total_ms / processed, cpu_threads, performance.detector_width, visible.size(), evaluated,
+            syslog(LOG_INFO, "detector=%s identity=opencv-cpu %.2f processed_fps, %.1f ms mean frame, threads=%d, detector_width=%d, faces=%zu, identity_checks=%zu, skipped=%llu; details in app GUI",
+                dlpu.status().detector_backend.c_str(), processed / seconds, total_ms / processed, cpu_threads, performance.detector_width, visible.size(), evaluated,
                 static_cast<unsigned long long>(performance.skipped_capture_frames));
             processed = 0; total_ms = 0; last_report = now;
         }
@@ -471,6 +487,15 @@ int run(const facelab::Config& config) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // exec-only internal entry. No VDO, gallery, events or API are initialized in
+    // the worker, so a Larod compiler/job failure cannot trap those services.
+    if (argc == 4 && std::string(argv[1]) == "--dlpu-worker") {
+        char* end = nullptr;
+        errno = 0;
+        const long parent = std::strtol(argv[3], &end, 10);
+        if (errno || !end || *end || parent <= 1 || parent > 2147483647L) return EXIT_FAILURE;
+        return face_lab::dlpu_worker_main(argv[2], static_cast<pid_t>(parent));
+    }
     openlog(kAppName, LOG_PID | LOG_CONS, LOG_USER);
     try {
         std::vector<std::string> args;

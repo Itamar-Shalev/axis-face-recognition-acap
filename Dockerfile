@@ -78,7 +78,14 @@ RUN mkdir -p lib licenses certs && \
 # Models are supplied by scripts/build.py after checksum verification.
 # No enrollment data is accepted by the build-context allowlist.
 RUN . /opt/axis/acapsdk/environment-setup* && \
+    dlpu_assets=() && \
+    if [[ -f model/yunet_int8.tflite && -f model/yunet_runtime.json ]]; then \
+      dlpu_assets=(-a model/yunet_int8.tflite -a model/yunet_runtime.json); \
+    elif [[ -e model/yunet_int8.tflite || -e model/yunet_runtime.json ]]; then \
+      echo "Incomplete DLPU candidate: model and contract must be supplied together" >&2; exit 1; \
+    fi && \
     acap-build . \
+      "${dlpu_assets[@]}" \
       -a model/face_detection_yunet_2023mar.onnx \
       -a model/face_recognition_sface_2021dec.onnx \
       -a licenses/YuNet-LICENSE.txt \

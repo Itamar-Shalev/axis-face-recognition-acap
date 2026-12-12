@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace face_lab {
@@ -24,6 +25,7 @@ inline unsigned effective_cpu_threads(unsigned requested, unsigned hardware = st
 }
 
 struct PerformanceSample {
+    std::string detector_backend = "opencv-cpu";
     int requested_fps = 0;
     int cpu_threads = 0;
     int detector_width = 0;

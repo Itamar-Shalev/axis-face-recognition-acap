@@ -219,6 +219,7 @@ std::string decode64(const std::string& input, std::size_t limit = MaxJpeg) {
 }
 Json defaults() {
     return {{"analysis_fps", 15}, {"cpu_threads", 4}, {"detector_width", 640}, {"max_identity_faces", 5},
+        {"detector_backend", "auto"},
         {"detection_threshold", .8}, {"match_threshold", .5}, {"match_margin", .05},
         {"min_face_pixels", 80}, {"min_eye_distance", 24}, {"min_blur", 35},
         {"confirm_frames", 2}, {"event_cooldown_seconds", 10}, {"capture_interval_seconds", 5},
@@ -255,6 +256,11 @@ Json validated_settings(Json previous, const Json& patch) {
             if (it.key() == "detector_width" && value != 320 && value != 480 && value != 640)
                 invalid("detector_width must be 320, 480 or 640.");
             previous[it.key()] = fractional ? Json(value) : Json(static_cast<int>(value));
+        } else if (it.key() == "detector_backend") {
+            if (!it.value().is_string() ||
+                (it.value() != "cpu" && it.value() != "auto" && it.value() != "dlpu"))
+                invalid("Detector backend must be cpu, auto or dlpu.");
+            previous[it.key()] = it.value();
         } else if (it.key() == "webhook_enabled" || it.key() == "axis_events_enabled") {
             if (!it.value().is_boolean()) invalid(it.key() + " must be true or false.");
             previous[it.key()] = it.value();
@@ -606,20 +612,28 @@ public:
         for (auto it = event_history.rbegin(); it != event_history.rend() && recent_events.size() < 100; ++it) recent_events.push_back(*it);
         const auto integrations = events.snapshot();
         const auto age = std::chrono::duration<double>(Clock::now() - last_frame_time).count();
-        return {{"ok", true}, {"version", "0.2.4"}, {"camera", {{"width", width}, {"height", height}, {"backend", "CPU"},
+        return {{"ok", true}, {"version", "0.3.0"}, {"camera", {{"width", width}, {"height", height},
+                {"backend", acceleration.active() ? "DLPU + CPU" : acceleration.detector_backend == "none" ? "Waiting" : "CPU"},
                 {"cpu_threads_available", cpu_threads_available()}}},
-            {"status", {{"running", running && frame_seq > 0 && age < 5}, {"gallery_people", gallery.at("people").size()},
-                {"fps", fps}, {"inference_ms", inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},
+            {"status", {{"running", running && frame_seq > 0 && age < 5 && acceleration.detector_backend != "none"}, {"gallery_people", gallery.at("people").size()},
+                {"fps", acceleration.detector_backend == "none" ? 0 : fps},
+                {"inference_ms", acceleration.detector_backend == "none" ? 0 : inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},
                 {"frame_age_seconds", frame_seq ? age : -1.0}, {"uptime_s", std::chrono::duration<double>(Clock::now() - started).count()},
                 {"storage_bytes", storage_bytes}, {"storage_limit_bytes", config.at("max_storage_mb").get<std::uint64_t>() * MiB},
                 {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error},
                 {"capture_policy", {{"quality_rejected", capture_quality_rejected}, {"collecting", capture_collecting},
                     {"duplicates_suppressed", capture_duplicates_suppressed}, {"saved", capture_saved}}},
+                {"acceleration", {{"requested_backend", acceleration.requested_backend}, {"state", acceleration.state},
+                    {"detector_backend", acceleration.detector_backend}, {"recognition_backend", acceleration.recognition_backend},
+                    {"model_name", acceleration.model_name}, {"model_sha256", acceleration.model_sha256},
+                    {"model_calibration", acceleration.model_calibration}, {"available", acceleration.available},
+                    {"load_ms", acceleration.load_ms}, {"inference_ms", acceleration.inference_ms}, {"error", acceleration.error}}},
                 {"performance", {{"requested_fps", performance.requested_fps}, {"cpu_threads", performance.cpu_threads},
+                    {"detector_backend", performance.detector_backend}, {"frame_seq", performance_frame_seq},
                     {"detector_width", performance.detector_width}, {"detector_ms", performance.detector_ms},
                     {"recognition_ms", performance.recognition_ms}, {"preview_ms", performance.preview_ms},
                     {"total_ms", performance.total_ms}, {"skipped_capture_frames", performance.skipped_capture_frames},
-                    {"dlpu_active", false}}}}},
+                    {"dlpu_active", acceleration.active()}}}}},
             {"faces", age < 5 ? faces : Json::array()}, {"captures", history}, {"people", public_people()}, {"groups", public_groups()},
             {"events", recent_events}, {"settings", public_settings(config)},
             {"integrations", {{"axis", channel_json(integrations.axis)}, {"webhook", channel_json(integrations.webhook)},
@@ -669,6 +683,8 @@ public:
     int width = 1280, height = 720;
     double fps = 0, inference_ms = 0;
     PerformanceSample performance;
+    std::uint64_t performance_frame_seq = 0;
+    AccelerationStatus acceleration;
     bool running = true, events_dirty = false;
 };
 
@@ -691,7 +707,12 @@ void LabRuntime::set_upload_processor(UploadProcessor processor) {
 void LabRuntime::record_performance(const PerformanceSample& performance) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->performance = performance;
+    impl_->performance_frame_seq = impl_->frame_seq;
     impl_->inference_ms = performance.total_ms;
+}
+void LabRuntime::record_acceleration(const AccelerationStatus& acceleration) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->acceleration = acceleration;
 }
 void LabRuntime::set_error(const std::string& error) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -721,7 +742,8 @@ void LabRuntime::flush() {
 }
 
 std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> samples,
-    std::string jpeg, int width, int height, double inference_ms) {
+    std::string jpeg, int width, int height, double inference_ms,
+    const PerformanceSample* performance, const AccelerationStatus* acceleration) {
     auto& r = *impl_;
     std::vector<RecognitionEvent> emissions;
     std::vector<VisibleFace> visible;
@@ -739,6 +761,8 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
         r.frame_at = iso_time(wall_now);
         r.inference_ms = inference_ms;
         r.frames.push_back({++r.frame_seq, std::move(jpeg)});
+        if (performance) { r.performance = *performance; r.performance_frame_seq = r.frame_seq; }
+        if (acceleration) r.acceleration = *acceleration;
         while (r.frames.size() > 3) r.frames.pop_front();
         r.faces = Json::array();
         r.prune();

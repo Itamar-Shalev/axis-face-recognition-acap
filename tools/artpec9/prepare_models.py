@@ -10,8 +10,11 @@ import copy
 import collections
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+
+from runtime_contract import build_yunet_runtime_contract
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "2")
@@ -242,8 +245,10 @@ def main():
     files = []
     if a.calibration_dir:
         files = sorted(x for x in a.calibration_dir.rglob("*") if x.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"})
-        if len(files) < 100:
-            p.error("Supply at least 100 varied local calibration samples; SFace requires aligned112x112 face crops")
+        if not 100 <= len(files) <= 10000:
+            p.error("Supply 100–10000 varied local calibration samples; SFace requires aligned112x112 face crops")
+        if len({hashlib.sha256(path.read_bytes()).digest() for path in files}) < 100:
+            p.error("Supply at least 100 distinct calibration files, not renamed duplicates")
     def representative():
         if a.synthetic_calibration_smoke_only:
             for data in synthetic_inputs(hw):
@@ -260,7 +265,10 @@ def main():
                     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
                 else:
                     scale = min(hw[0] / image.shape[0], hw[1] / image.shape[1])
-                    resized = cv2.resize(image, (round(image.shape[1] * scale), round(image.shape[0] * scale)), interpolation=cv2.INTER_LINEAR)
+                    # Match the C++ preprocessing contract's positive half-up
+                    # dimension rounding, including unusual aspect ratios.
+                    resized = cv2.resize(image, (max(1, math.floor(image.shape[1] * scale + .5)),
+                                                max(1, math.floor(image.shape[0] * scale + .5))), interpolation=cv2.INTER_LINEAR)
                     image = np.zeros((*hw, 3), dtype=np.uint8)
                     image[:resized.shape[0], :resized.shape[1]] = resized
                 data = image[np.newaxis].astype(np.float32)
@@ -329,10 +337,13 @@ def main():
         if len(variable[0]["shape"]) != 4 or len(variable[1]["shape"]) != 4:
             raise RuntimeError("Candidate MUL inputs do not use explicit 4D shapes")
     report["mul_shapes_are_4d"] = True
+    runtime_contract = build_yunet_runtime_contract(report) if a.kind == "yunet" else None
     # Only publish outputs after every host check has passed. The report still
     # explicitly records that device compilation and accuracy are unverified.
     target.write_bytes(tflite)
     (a.output / f"{a.kind}_candidate_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if runtime_contract:
+        (a.output / "yunet_runtime.json").write_text(json.dumps(runtime_contract, indent=2) + "\n")
     print(json.dumps(report, indent=2), flush=True)
 
 

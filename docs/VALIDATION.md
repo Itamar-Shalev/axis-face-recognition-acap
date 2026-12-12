@@ -1,4 +1,80 @@
-# Version 0.2.4 — clear captures and people management — 2026-12-10
+# Version 0.3.0 — DLPU development — 2026-12-10
+
+## Confirmed baseline and current boundary
+
+The user confirmed that signed version **0.2.4 works on AXIS Q1728,
+P3288-LVE and Q6355-LE**, all reported as AXIS OS 13.0.114. The earlier Q1728
+reports confirmed settings/enrollment writes and improved capture behavior.
+These are user-reported installation and basic-operation results, not controlled
+DLPU, biometric-accuracy, throughput or long-duration measurements.
+
+The signed baseline is published as
+[v0.2.4](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.2.4),
+from source `5444454f17da02948f405805f6932a3c37d1b01e`. Its
+[manual build](https://github.com/Itamar-Shalev/axis-face-recognition-acap/actions/runs/48433343893)
+passed. The signed EAP SHA-256 is
+`1505f712243f0e18751e35356e7b36f19a927b2fa7e04517926b121002ff054c`.
+This CPU baseline is separate from the new 0.3.0 source and any later package.
+
+Version 0.3.0 implements supervised Larod inference, candidate validation,
+quantized YuNet decoding and explicit Auto/CPU/DLPU-required modes. SFace and its
+gallery format remain unchanged. The default CI package has **no calibrated
+DLPU candidate**, so Auto uses CPU fallback. No camera compiler success or speedup
+is claimed until a representative-image candidate is installed and measured.
+
+## Host evidence and required target evidence
+
+| Layer | Evidence / remaining work |
+| --- | --- |
+| YuNet contract, quantization and decoder | 565 standalone checks passed locally, including all 256 input values at two scales |
+| Independent postprocessing comparison | Four differential cases passed against NumPy and actual OpenCV NMS: landscape, portrait, odd dimensions and unsigned tensors |
+| Contract export and packaging | Nine metadata tests and eleven tooling tests passed locally; synthetic candidates, hash/contract mismatch, runtime size limits and private-data copying are covered |
+| Updated converter | YuNet synthetic host smoke rerun completed and exported the runtime contract; output remains diagnostic-only |
+| Larod lifecycle and supervision | Fake-Larod and process/IPC regression suites cover owned resources, malformed replies, deadlines and failure handling; they do not exercise the real accelerator |
+| Source and target package | Use the final source commit's Actions result and inspected artifact checksum; successful compilation does not establish hardware inference |
+| Representative calibration | Required: 100–200 varied camera-scene images, with separate held-out validation scenes |
+| ARTPEC-9 compilation and model execution | Not yet measured for the new candidate on any of the three cameras |
+| Face accuracy, CPU/memory and speedup | Not established; collect comparable CPU/DLPU evidence before making a claim |
+
+The model is reported active only after a real worker job and successful decoding.
+Model load and manifest permission alone never set DLPU-active status. Auto
+continues CPU detection while loading or after failure; DLPU-required mode pauses
+analytics instead. The independent native preview and API remain usable during
+ordinary worker failures. The five-minute load and three-second job deadlines
+contain userspace worker/service stalls, not whole-device/kernel failures.
+
+## Device acceptance for an accelerated candidate
+
+1. Record source commit, package SHA-256, candidate model hash, exact camera/OS,
+   stream configuration and other active applications. Keep a gallery backup.
+2. Start in CPU mode and verify existing people, groups, portraits, settings,
+   capture quality, enrollment and native video. Measure a comparable baseline.
+3. Select Auto, observe preparation, and wait for actual `a9-dlpu-tflite` readiness.
+   Keep the compiler error if it falls back; do not count that run as accelerated.
+4. Compare detection boxes and five landmarks against CPU on held-out scenes;
+   test distance, pose, lighting, motion, empty scenes and concurrent faces.
+5. Measure zero-, one- and several-face operation separately. Use
+   `scripts/measure_acceleration.py --require-dlpu` for the accelerated run and
+   inspect fallback, stale-state and restart findings. The report samples API
+   state; it does not record every analyzed frame or measure biometric errors.
+6. Check real matched/unmatched identity outcomes. Although SFace is unchanged,
+   different detector landmarks can alter alignment and comparison scores.
+7. Verify capture FIFO, saved settings, profile upload, AXIS Rules, receiver-side
+   webhooks/MQTT, app restart and camera reboot. Observe sustained resource use.
+8. Test a missing/rejected candidate: Auto must report CPU fallback; DLPU required
+   must pause analysis, and selecting CPU must recover without changing people.
+
+Collection, conversion, package and measurement commands are in
+[ARTPEC9_ACCELERATION.md](ARTPEC9_ACCELERATION.md). Calibration images, personal
+labels, credentials and gallery exports remain private and are not public CI
+attachments. A new EAP requires its own signature for normal AXIS OS 13 deployment.
+
+---
+
+# Historical version 0.2.4 — clear captures and people management — 2026-12-10
+
+The following records the original implementation and acceptance plan. The later
+user confirmation of basic operation on three cameras is recorded above.
 
 ## Evidence and scope
 

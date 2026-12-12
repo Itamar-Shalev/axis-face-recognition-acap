@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — ARTPEC-9 DLPU development
+
+- Add a real YuNet detector backend using Larod `a9-dlpu-tflite`. Keep the pinned
+  SFace CPU recognizer and registered gallery compatible. Load one private model
+  and reuse bounded, mapped quantized tensors with DMA synchronization.
+- Supervise Larod in an isolated worker executable with a five-minute model-load
+  deadline and three-second inference deadline. Ordinary worker/service failures
+  select explicit CPU fallback in Auto, or pause analysis in DLPU-required mode;
+  native video and the application API remain independent.
+- Validate candidate SHA-256, preprocessing and port/shape/type contracts;
+  quantize BGR inputs with a byte lookup, decode all YuNet heads, and map landmarks
+  to the source frame. Report DLPU active only after an actual job and successful
+  output decoding, not merely after a resource grant or model load.
+- Add English processor controls and status for detector/recognizer backends,
+  model preparation, latest DLPU job, calibration and failure reasons.
+- Add private scene collection, local conversion/contract export, a strictly
+  validated `--dlpu-candidate-dir` build option, and aggregate read-only CPU/DLPU
+  measurement. Keep images, galleries and credentials out of the build context.
+- Add portable, differential OpenCV, fake-Larod and process-failure regression
+  checks. Synthetic model conversion remains diagnostic-only. **Default CI
+  packages contain no calibrated DLPU candidate and use CPU fallback.** Actual
+  ARTPEC-9 compilation, accuracy and performance are still hardware gates.
+
 ## 0.2.4 — clear captures, editable profiles and people groups
 
 - Stop persisting low-quality detections. Require separate capture confidence,

@@ -17,9 +17,10 @@
   };
   const titles = {live: 'Live overview', captures: 'Face captures', people: 'Registered people', events: 'Recognition events', settings: 'Settings'};
   const fieldDefinitions = [
+    ['performance-fields', 'detector_backend', 'Face detection processor', 'select', null, null, null, 'Auto tries the ARTPEC-9 DLPU and keeps CPU detection available. DLPU required pauses analysis if the accelerator cannot run. Recognition continues to use the existing SFace model on the CPU.'],
     ['performance-fields', 'analysis_fps', 'Requested analysis FPS', 'number', 1, 15, 1, 'Maximum analysis frames per second. The Analysis speed tile reports measured throughput; smooth video has its own 25 FPS target.'],
     ['performance-fields', 'cpu_threads', 'CPU threads', 'number', 1, 4, 1, 'Threads available to the face models. The camera limits this to its available CPUs. Other apps share these resources.'],
-    ['performance-fields', 'detector_width', 'Face detector input size', 'select', null, null, null, 'Longest side in pixels. A smaller input reduces detector work but can miss smaller or more distant faces.'],
+    ['performance-fields', 'detector_width', 'CPU detector input size', 'select', null, null, null, 'Longest side in pixels for CPU detection. A smaller input can miss smaller or more distant faces. The DLPU detector uses its fixed 640 × 384 input with padding.'],
     ['performance-fields', 'max_identity_faces', 'Faces compared per analysis frame', 'number', 1, 20, 1, 'Maximum faces sent to identity comparison in one analyzed frame. More faces add processing time.'],
     ['recognition-fields', 'detection_threshold', 'Minimum detection score', 'number', 0.5, 0.99, 0.01, 'A detector score from 0 to 1. Only scores at or above this value are considered.'],
     ['recognition-fields', 'match_threshold', 'Minimum similarity', 'number', 0.1, 0.99, 0.01, 'Cosine similarity required for a known identity. For example, 0.50 is displayed as a 50% similarity score; it is not a probability.'],
@@ -43,6 +44,87 @@
     ['integration-fields', 'webhook_enabled', 'Enable webhook delivery', 'checkbox', null, null, null, 'Send event JSON to your configured endpoint. HTTPS protects its contents in transit.'],
     ['integration-fields', 'webhook_url', 'Webhook URL', 'url', null, null, null, 'Use the endpoint of the application that should receive recognition events.'],
   ];
+
+  // BEGIN ACCELERATION STATUS
+  // Requested configuration never establishes that a hardware backend is active.
+  // Only the exact backend reported after a successful device job may do that.
+  const detectorChoices = [['auto', 'Auto · DLPU with CPU fallback'], ['cpu', 'CPU'], ['dlpu', 'DLPU required']];
+
+  function accelerationPresentation(acceleration, legacyBackend = '') {
+    const info = acceleration && typeof acceleration === 'object' ? acceleration : {};
+    const stateName = typeof info.state === 'string' ? info.state : '';
+    const active = typeof info.detector_backend === 'string' ? info.detector_backend : '';
+    const detectorNames = {'opencv-cpu': 'CPU · OpenCV', 'a9-dlpu-tflite': 'ARTPEC-9 DLPU', 'armnn-cpu-tflite': 'CPU · Arm NN', none: 'Not running'};
+    const detector = active === 'a9-dlpu-tflite' && stateName !== 'ready' ? 'DLPU · not ready' : detectorNames[active] || (legacyBackend === 'CPU' ? 'CPU · OpenCV' : 'Not reported');
+    const recognition = info.recognition_backend === 'opencv-cpu' || legacyBackend === 'CPU' ? 'CPU · SFace' : 'Not reported';
+    const dlpuActive = active === 'a9-dlpu-tflite' && stateName === 'ready';
+    let badge = 'Awaiting processor status', tone = 'muted', notice = '';
+    if (dlpuActive) { badge = 'DLPU active'; tone = 'ready'; }
+    else if (stateName === 'loading' || stateName === 'warming') {
+      badge = 'Preparing DLPU'; tone = 'loading';
+      notice = 'The camera is loading and compiling the detector. The first load can take several minutes. ' + (active === 'opencv-cpu' ? 'CPU detection continues during preparation.' : 'Face analysis will begin when preparation completes.') + ' Live camera video is independent.';
+    } else if (stateName === 'fallback') {
+      badge = active === 'opencv-cpu' ? 'CPU fallback' : 'DLPU unavailable'; tone = 'warning';
+      notice = active === 'opencv-cpu' ? 'Face detection is running on the CPU. ' : 'Face analysis is waiting for an available detector. ';
+      if (info.available === false) notice += 'No calibrated DLPU detector is installed. ';
+    } else if (stateName === 'failed') {
+      badge = 'DLPU unavailable'; tone = 'error';
+      notice = 'DLPU required is selected, so face analysis is paused. Select Auto or CPU to resume CPU detection. Live camera video remains independent.';
+    } else if (active === 'opencv-cpu' || active === 'armnn-cpu-tflite' || legacyBackend === 'CPU') {
+      badge = 'CPU analysis'; tone = 'muted';
+    } else if (active === 'none') {
+      badge = 'Analysis paused'; tone = 'warning';
+    }
+    const error = typeof info.error === 'string' ? info.error.slice(0, 1500).trim() : '';
+    if (error) notice = (notice ? notice.trim() + ' ' : '') + error;
+    const elapsed = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+    const loadMs = elapsed(info.load_ms);
+    const jobMs = dlpuActive ? elapsed(info.inference_ms) : null;
+    return {
+      badge, tone, notice: notice.trim(), detector, recognition, dlpuActive,
+      model: typeof info.model_name === 'string' && info.model_name ? info.model_name.slice(0, 240) : 'No DLPU model reported',
+      hash: typeof info.model_sha256 === 'string' && /^[a-f0-9]{64}$/i.test(info.model_sha256) ? info.model_sha256 : '',
+      calibration: typeof info.model_calibration === 'string' ? info.model_calibration.slice(0, 240) : '',
+      load: loadMs === null ? 'Not measured' : (loadMs / 1000).toFixed(2) + ' s',
+      job: jobMs === null ? 'Not measured' : jobMs.toFixed(2) + ' ms',
+    };
+  }
+
+  function renderAcceleration(acceleration, legacyBackend) {
+    const view = accelerationPresentation(acceleration, legacyBackend);
+    for (const prefix of ['live-', '']) {
+      $(prefix + 'detection-backend').textContent = view.detector;
+      $(prefix + 'recognition-backend').textContent = view.recognition;
+      const badge = $(prefix + 'acceleration-badge');
+      badge.textContent = view.badge; badge.className = 'acceleration-badge ' + view.tone;
+      const notice = $(prefix + 'acceleration-notice');
+      notice.textContent = view.notice; notice.hidden = !view.notice;
+    }
+    $('acceleration-model').textContent = view.model;
+    $('acceleration-model-hash').textContent = view.hash ? 'SHA-256 ' + view.hash : '';
+    $('acceleration-model-hash').hidden = !view.hash;
+    $('acceleration-calibration').textContent = view.calibration ? 'Calibration: ' + view.calibration : '';
+    $('acceleration-calibration').hidden = !view.calibration;
+    $('acceleration-load-time').textContent = view.load;
+    $('acceleration-job-time').textContent = view.job;
+    return view;
+  }
+
+  function readSettingValue(key, type, input) {
+    if (key === 'detector_backend') {
+      if (!detectorChoices.some(([value]) => value === input.value)) throw new Error('Choose a supported face detection processor.');
+      return input.value;
+    }
+    return type === 'checkbox' ? input.checked : type === 'number' || type === 'select' ? Number(input.value) : input.value.trim();
+  }
+
+  function updateBackendHint() {
+    const selected = $('setting-detector_backend').value;
+    const hint = $('acceleration-choice-help');
+    hint.hidden = selected !== 'dlpu';
+    hint.textContent = selected === 'dlpu' ? 'DLPU required stops face analysis if no compatible detector can run. Choose Auto to keep CPU fallback available.' : '';
+  }
+  // END ACCELERATION STATUS
 
   // BEGIN PREVIEW TRANSPORT
   // VAPIX HTTP video uses camera authentication and never passes through the
@@ -672,6 +754,9 @@
       $('connection-error').textContent = message || 'Check your connection and make sure Face Recognition Lab is running.';
     }
     if (!ok) {
+      for (const id of ['acceleration-badge', 'live-acceleration-badge']) {
+        $(id).textContent = 'Status unavailable'; $(id).className = 'acceleration-badge muted';
+      }
       $('face-overlays').replaceChildren();
       $('live-face-list').replaceChildren(node('span', 'muted small', 'Analysis is unavailable. Camera video has its own connection.'));
       $('frame-timestamp').textContent = 'Analysis unavailable';
@@ -704,7 +789,7 @@
       state.lastReceived = Date.now();
       state.snapshot = snapshot;
       const notices = [snapshot.status.error, snapshot.status.storage_error];
-      if (!snapshot.status.running && !snapshot.status.error) notices.push('The analysis engine has not produced a recent frame. Check the application log if this continues.');
+      if (!snapshot.status.running && !snapshot.status.error && !['loading', 'warming', 'failed'].includes(snapshot.status.acceleration?.state)) notices.push('The analysis engine has not produced a recent frame. Check the application log if this continues.');
       connection(true, notices.filter(Boolean).join(' '));
       render(snapshot);
     } catch (error) {
@@ -732,9 +817,10 @@
   function render(snapshot) {
     const status = snapshot.status;
     const camera = snapshot.camera || {};
+    const acceleration = renderAcceleration(status.acceleration, camera.backend);
     $('version-label').textContent = 'Face Recognition Lab ' + (snapshot.version || '');
     $('device-name').textContent = camera.model || 'AXIS camera';
-    $('device-detail').textContent = [camera.backend ? camera.backend + ' inference' : '', camera.width && camera.height ? camera.width + ' × ' + camera.height : ''].filter(Boolean).join(' · ');
+    $('device-detail').textContent = [acceleration.detector + ' detection', camera.width && camera.height ? camera.width + ' × ' + camera.height : ''].filter(Boolean).join(' · ');
     $('last-update').textContent = 'Updated ' + time(new Date().toISOString());
     $('metric-faces').textContent = integer(snapshot.faces.length);
     $('metric-known').textContent = integer(snapshot.faces.filter((face) => face.state === 'recognized').length);
@@ -1075,6 +1161,7 @@
     replaceList(help, helpContent);
   }
 
+  // BEGIN SETTINGS CONTROLS
   function buildSettings() {
     for (const [container, key, title, type, min, max, step, description] of fieldDefinitions) {
       const label = node('label', type === 'checkbox' ? 'checkbox-field' : 'field');
@@ -1082,6 +1169,7 @@
       input.dataset.setting = key;
       if (type === 'number') { input.min = min; input.max = max; input.step = step; input.required = true; }
       if (key === 'detector_width') for (const size of [320, 480, 640]) { const option = node('option', '', size + ' px'); option.value = String(size); input.append(option); }
+      if (key === 'detector_backend') for (const [value, text] of detectorChoices) { const option = node('option', '', text); option.value = value; input.append(option); }
       if (type === 'url') { input.placeholder = 'https://your-server.example/events'; input.maxLength = 2048; label.classList.add('full-span'); }
       if (type === 'checkbox') { const copy = node('span', 'checkbox-copy'); copy.append(node('strong', '', title), node('small', '', description)); label.append(input, copy); }
       else label.append(node('span', '', title), input, node('small', '', description));
@@ -1101,17 +1189,19 @@
     state.savedSettings = {...settings};
     for (const [, key, , type] of fieldDefinitions) {
       const input = $('setting-' + key);
-      if (type === 'checkbox') input.checked = !!settings[key]; else input.value = settings[key] ?? '';
-      input.disabled = false;
+      if (type === 'checkbox') input.checked = !!settings[key]; else input.value = settings[key] ?? (key === 'detector_backend' ? 'cpu' : '');
+      input.disabled = key === 'detector_backend' && settings[key] === undefined;
     }
     $('setting-webhook_token').value = ''; $('setting-webhook_token').disabled = false;
     $('clear-webhook-token').checked = false; $('clear-webhook-token').disabled = false;
     $('token-status').textContent = settings.webhook_token_set ? 'A token is saved on the camera. It is never returned to this page. Enter a new value to replace it.' : 'No token is saved. Enter one only if your receiving endpoint requires it.';
     state.settingsDirty = false; $('unsaved-indicator').hidden = true; setError('settings-error', ''); syncButtons();
+    updateBackendHint();
   }
 
   function markSettingsDirty() {
     state.settingsDirty = true; $('unsaved-indicator').hidden = false; syncButtons();
+    updateBackendHint();
   }
 
   async function saveSettings(event) {
@@ -1121,7 +1211,8 @@
       const payload = {};
       for (const [, key, , type] of fieldDefinitions) {
         const input = $('setting-' + key);
-        const value = type === 'checkbox' ? input.checked : type === 'number' || type === 'select' ? Number(input.value) : input.value.trim();
+        if (input.disabled) continue;
+        const value = readSettingValue(key, type, input);
         if (value !== state.savedSettings[key]) payload[key] = value;
       }
       if ($('setting-webhook_token').value) payload.webhook_token = $('setting-webhook_token').value;
@@ -1133,6 +1224,7 @@
       toast('Settings saved. New observations will use the updated settings.'); requestRefresh();
     }, 'settings-error');
   }
+  // END SETTINGS CONTROLS
 
   function openEnrollment(ids) {
     if (ids.length > 20) { toast('Select up to 20 reference captures for one person.', 'error'); return; }

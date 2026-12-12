@@ -6,7 +6,16 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GU
 
 [מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
 
-## Version 0.2.4
+## Version 0.3.0 — DLPU development
+
+The signed [0.2.4 release](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.2.4)
+is the user-confirmed working CPU baseline on Q1728, P3288-LVE and Q6355-LE
+cameras with AXIS OS 13.0.114. Version 0.3.0 adds a real Larod path for YuNet face
+detection on the ARTPEC-9 DLPU; SFace identity extraction stays on the CPU.
+**The default build contains no calibrated DLPU candidate and uses CPU fallback.**
+A representative-image candidate and camera validation are needed before an
+accelerated package can claim a measured improvement. See the
+[DLPU development guide](docs/ARTPEC9_ACCELERATION.md).
 
 Open **Apps → Face Recognition Lab → Open** in the camera. Detect faces, inspect
 model scores and image quality, select captures to register people, manage the
@@ -18,7 +27,7 @@ enrollment workflow.
 | Live view | Independent native H.264 camera stream, bounded MJPEG fallback, and a separate analyzed-frame mode with exact frame-sequence boxes and scores |
 | Captures | Save only clear, qualified faces; select the best of consecutive observations and suppress repeated identities/crops across short tracking gaps |
 | People | Direct photo upload inside profiles, reference management, primary portrait selection, names, multiple named groups, export and restore |
-| Settings | CPU thread budget, requested analysis rate, detector size and identity work cap; thresholds, quality gates, confirmations, capture/event intervals and storage limits |
+| Settings | Auto/CPU/DLPU-required detector selection, actual processor status, CPU thread budget, analysis rate, detector size and identity work cap; quality, capture/event intervals and storage limits |
 | Events | Native AXIS Rules events, a richer MQTT-compatible event, and asynchronous HTTP/HTTPS webhooks |
 | Retention | FIFO history, maximum 90 days, with count and byte limits; enrolled reference images do not expire automatically |
 | Integration feedback | Actual AXIS event-service acceptance and webhook results; MQTT connection/publication checked through the camera APIs |
@@ -31,19 +40,19 @@ enrollment workflow.
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, version `0.2.4` |
-| Models | Pinned OpenCV YuNet and SFace ONNX models |
-| Execution | On-camera CPU; default up to 4 OpenCV threads, bounded by available cores; **the installed recognition pipeline does not use the DLPU** |
-| Source / detector | Request 1280 × 720 RGB; detector longest edge configurable as 320, 480 or 640, default 640; landmarks mapped back for full-source alignment |
+| Package | `face_recognition`, development version `0.3.0` |
+| Models | Pinned YuNet/SFace ONNX CPU models; optional checksum-bound YuNet int8 TFLite detector and tensor contract |
+| Execution | Auto uses `a9-dlpu-tflite` when a valid candidate completes real inference; otherwise explicit CPU fallback. SFace remains CPU; up to 4 OpenCV threads |
+| Source / detector | Request 1280 × 720 RGB; CPU detector edge 320/480/640; optional DLPU input fixed at 640 × 384 with padding; landmarks map back for full-source alignment |
 | Work limit | Up to 32 displayed faces; identity extractions configurable from 1 to 20 per frame, default 5, largest usable faces first |
 | Analysis rate | Request 15 FPS by default, configurable 1–15; actual measured throughput depends on face count, camera load and settings |
 | Preview rate | Native stream requests 25 FPS independently of analysis; camera capture mode, network and browser determine the achieved rate |
 
-This is an independent project under active development. The user confirmed
-on-camera enrollment and settings writes work in 0.2.3 on the Q1728. The 0.2.4
-capture policy, profile uploads and groups require a device acceptance test of
-their own; a successful SDK build does not measure recognition accuracy.
-See the dated [validation record](docs/VALIDATION.md).
+This is an independent project under active development. The user's 0.2.4
+multi-camera report establishes installation and basic operation, not a controlled
+accuracy, uptime or performance benchmark. No ARTPEC-9 DLPU compilation result,
+DLPU speedup or 0.3.0 hardware acceptance is claimed from host tests. See the
+dated [validation record](docs/VALIDATION.md).
 
 ## Install and open
 
@@ -161,6 +170,14 @@ package job succeeds. Automatic push/PR builds use a synthetic vendor ID and
 discard their packages. Manual builds create the installable development EAP;
 signing remains a separate official service operation.
 
+The standard workflow deliberately builds without private calibration inputs or
+a DLPU candidate. For an accelerated device-validation build, prepare the model
+locally and pass `--dlpu-candidate-dir private/dlpu-candidate/yunet`. The helper
+checks the candidate hash, tensor contract and conversion report, rejects
+synthetic-calibration artifacts, and copies only the model and runtime contract.
+Follow the complete [calibration and build steps](docs/ARTPEC9_ACCELERATION.md);
+do not add calibration photographs or identity backups to GitHub.
+
 ### Source organization
 
 | Path | Purpose |
@@ -171,13 +188,16 @@ signing remains a separate official service operation.
 | `app/event_dispatch.cpp` | Native event declarations and independent bounded webhook delivery |
 | `app/html/` | Offline browser GUI; no external scripts, fonts or CDN |
 | `app/recognition.cpp` | Pinned SFace verification and normalized embedding extraction |
+| `app/dlpu_detector.cpp`, `app/dlpu_process.cpp`, `app/dlpu_worker.cpp` | Candidate validation, supervised accelerator process and CPU fallback |
+| `app/larod_model.cpp`, `app/yunet_tensor_decoder.hpp` | Reusable Larod tensors, BGR quantization and YuNet head decoding |
 | `scripts/` | Isolated builds, model download and the optional legacy enrollment tools |
+| `tools/artpec9/` | Local model conversion and versioned runtime tensor contracts |
 | `tests/` | Runtime, transport, decision, packaging and real local HTTP/TLS tests |
 
 The persisted GUI settings are authoritative for performance, detection and
 matching. The legacy CLI arguments remain accepted for compatibility; use
-**Settings** to change analysis FPS, CPU threads, detector size and identity work
-cap. NMS and model paths remain build/developer settings. Capture uses a bounded
+**Settings** to change detector processor, analysis FPS, CPU threads, CPU detector
+size and identity work cap. NMS and model paths remain build/developer settings. Capture uses a bounded
 latest-frame handoff: an overloaded analyzer skips superseded frames instead of
 building an increasingly delayed queue. Stage timings and skipped-frame counts
 describe actual work; a requested FPS value is not a throughput guarantee.
@@ -195,13 +215,13 @@ and the [validation record](docs/VALIDATION.md). Tests use synthetic embeddings,
 public model fixtures and local test receivers; they do not contain private faces.
 The app does not identify people who have not been explicitly enrolled.
 
-Planned work after device acceptance: sustained multi-camera tests, measuring
-false matches and missed matches in realistic scenes, storage options for longer
-histories, and an ARTPEC-9 DLPU model pipeline with its own validation. Conversion
-experiments and a standalone Larod probe are documented in
-[ARTPEC9_ACCELERATION.md](docs/ARTPEC9_ACCELERATION.md); they are not enabled in
-the installed application. No DLPU speed-up or biometric accuracy result is
-implied by the current build.
+The next DLPU gate is a representative-image YuNet candidate compiled and
+measured on the camera, with held-out detection and landmark checks. The
+supervised accelerator implementation, collector, conversion tool and read-only
+measurement workflow are documented in
+[ARTPEC9_ACCELERATION.md](docs/ARTPEC9_ACCELERATION.md). Full SFace acceleration,
+sustained multi-camera tests and measured biometric error rates remain future
+work; the existing gallery is not migrated to a different embedding model.
 
 ## Sources and licenses
 

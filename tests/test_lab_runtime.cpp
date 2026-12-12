@@ -4,6 +4,7 @@
 #include "lab_runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -667,6 +669,170 @@ void test_legacy_reference_suffix_migration() {
     backup["gallery"]["people"][0]["references"][0]["image_id"] = "../../secret";
     post(fixture, "gallery_import", {{"gallery", backup}}, 400);
 }
+
+void test_acceleration_status_and_settings() {
+    Fixture fixture;
+    auto current = state(fixture);
+    require(current.at("settings").at("detector_backend") == "auto", "Upgraded settings default to automatic backend selection");
+    require(current.at("status").at("performance").at("dlpu_active") == false, "Configuration alone never claims DLPU activity");
+    for (const auto& invalid : Json::array({"gpu", "armnn-cpu-tflite", 1, nullptr, true}))
+        post(fixture, "settings", {{"detector_backend", invalid}}, 400);
+    post(fixture, "settings", {{"detector_backend", "dlpu"}});
+    fixture.reopen();
+    require(state(fixture).at("settings").at("detector_backend") == "dlpu", "Backend choice survives restart");
+    const auto before = json_response(request(fixture, "GET", "gallery_export"));
+    face_lab::AccelerationStatus acceleration;
+    acceleration.requested_backend = "dlpu";
+    acceleration.state = "loading";
+    acceleration.detector_backend = "none";
+    acceleration.available = true;
+    fixture.runtime->record_acceleration(acceleration);
+    publish(fixture, {}); // preview remains available while analysis is paused
+    current = state(fixture);
+    require(current.at("status").at("running") == false && current.at("status").at("fps") == 0,
+            "Required-mode loading cannot be counted as analyzed frames");
+    require(current.at("status").at("acceleration").at("state") == "loading", "Compilation state visible through API");
+    acceleration.state = "ready";
+    acceleration.detector_backend = "a9-dlpu-tflite";
+    acceleration.load_ms = 1234;
+    acceleration.inference_ms = 12.5;
+    fixture.runtime->record_acceleration(acceleration);
+    current = state(fixture);
+    require(current.at("status").at("performance").at("dlpu_active") == true,
+            "A completed DLPU inference is explicitly reported");
+    require(current.at("camera").at("backend") == "DLPU + CPU" &&
+            current.at("status").at("acceleration").at("recognition_backend") == "opencv-cpu",
+            "Detector acceleration never relabels CPU SFace");
+    acceleration.state = "fallback"; acceleration.detector_backend = "opencv-cpu";
+    acceleration.error = "fixture hardware failure"; acceleration.inference_ms = 0;
+    fixture.runtime->record_acceleration(acceleration);
+    current = state(fixture);
+    require(current.at("status").at("performance").at("dlpu_active") == false &&
+            current.at("status").at("acceleration").at("error") == "fixture hardware failure",
+            "Fallback reports the actual processor and reason");
+    const auto after = json_response(request(fixture, "GET", "gallery_export"));
+    require(after.at("gallery") == before.at("gallery") && after.at("images") == before.at("images"),
+            "Changing detector status/settings preserves gallery and references");
+}
+
+void test_frame_backend_measurement_association() {
+    Fixture fixture;
+    face_lab::PerformanceSample cpu;
+    cpu.detector_backend = "opencv-cpu";
+    cpu.detector_ms = 160; cpu.recognition_ms = 80; cpu.total_ms = 245;
+    face_lab::AccelerationStatus acceleration;
+    acceleration.state = "cpu";
+    fixture.runtime->publish_frame({}, kJpeg + "cpu", 1280, 720, cpu.total_ms, &cpu, &acceleration);
+    auto current = state(fixture);
+    const auto first = current.at("status").at("frame_seq").get<std::uint64_t>();
+    require(first == 1 && current.at("status").at("performance").at("frame_seq") == first,
+            "A published CPU frame and its performance sample must share one sequence");
+    require(current.at("status").at("performance").at("detector_backend") == "opencv-cpu" &&
+            current.at("status").at("performance").at("detector_ms") == 160 &&
+            current.at("status").at("inference_ms") == 245,
+            "A frame must retain the timings and backend that produced it");
+
+    // Compilation/status changes may arrive before another analyzed frame.
+    // Preserve the old measurement tag so the client can reject that mismatch.
+    acceleration.state = "loading"; acceleration.detector_backend = "none";
+    fixture.runtime->record_acceleration(acceleration);
+    current = state(fixture);
+    require(current.at("status").at("frame_seq") == first &&
+            current.at("status").at("performance").at("frame_seq") == first &&
+            current.at("status").at("performance").at("detector_backend") == "opencv-cpu" &&
+            current.at("status").at("acceleration").at("detector_backend") == "none",
+            "Preparing an accelerator cannot relabel an existing CPU frame");
+    acceleration.state = "ready"; acceleration.detector_backend = "a9-dlpu-tflite";
+    acceleration.inference_ms = 7.25;
+    fixture.runtime->record_acceleration(acceleration);
+    current = state(fixture);
+    require(current.at("status").at("performance").at("detector_backend") !=
+            current.at("status").at("acceleration").at("detector_backend") &&
+            current.at("status").at("performance").at("detector_ms") == 160,
+            "A pre-frame ready notification must leave an identifiable backend transition");
+
+    face_lab::PerformanceSample dlpu = cpu;
+    dlpu.detector_backend = "a9-dlpu-tflite";
+    dlpu.detector_ms = 12.5; dlpu.total_ms = 97.5;
+    fixture.runtime->publish_frame({}, kJpeg + "dlpu", 1280, 720, dlpu.total_ms, &dlpu, &acceleration);
+    current = state(fixture);
+    const auto second = current.at("status").at("frame_seq").get<std::uint64_t>();
+    require(second == first + 1 && current.at("status").at("performance").at("frame_seq") == second &&
+            current.at("status").at("performance").at("detector_backend") == "a9-dlpu-tflite" &&
+            current.at("status").at("acceleration").at("detector_backend") == "a9-dlpu-tflite",
+            "DLPU publication must associate the new frame, backend and measurements together");
+    require(current.at("status").at("performance").at("detector_ms") == 12.5 &&
+            current.at("status").at("inference_ms") == 97.5 &&
+            current.at("status").at("acceleration").at("inference_ms") == 7.25,
+            "Detector, full-frame and device-job latency must remain distinct");
+    const auto preview = request(fixture, "GET", "frame", {}, {{"seq", std::to_string(second)}});
+    require(preview.status == 200 && preview.body == kJpeg + "dlpu",
+            "The measured sequence must address the corresponding published image");
+    dlpu.total_ms = 99.5;
+    fixture.runtime->record_performance(dlpu); // overlay/commit time for this frame
+    current = state(fixture);
+    require(current.at("status").at("frame_seq") == second &&
+            current.at("status").at("performance").at("frame_seq") == second &&
+            current.at("status").at("performance").at("total_ms") == 99.5,
+            "Updating post-frame overhead must retain the measured frame association");
+    publish(fixture, {}); // legacy caller without a new performance sample
+    current = state(fixture);
+    require(current.at("status").at("frame_seq") == second + 1 &&
+            current.at("status").at("performance").at("frame_seq") == second,
+            "A frame without new measurements cannot silently inherit a fresh timing tag");
+
+    // Poll while a publisher alternates CPU and DLPU frames. A split update
+    // would allow a snapshot to pair one frame's times with another backend.
+    Fixture concurrent;
+    std::atomic<bool> start{false}, done{false};
+    std::exception_ptr publisher_error, reader_error;
+    std::thread publisher([&] {
+        while (!start.load()) std::this_thread::yield();
+        try {
+            for (unsigned sequence = 1; sequence <= 128; ++sequence) {
+                face_lab::PerformanceSample performance;
+                face_lab::AccelerationStatus backend;
+                const bool accelerated = sequence % 2 == 0;
+                performance.detector_backend = accelerated ? "a9-dlpu-tflite" : "opencv-cpu";
+                performance.detector_ms = sequence + 10; performance.total_ms = sequence + 100;
+                backend.detector_backend = performance.detector_backend;
+                backend.state = accelerated ? "ready" : "cpu";
+                concurrent.runtime->publish_frame({}, kJpeg, 1280, 720, performance.total_ms, &performance, &backend);
+                std::this_thread::yield();
+            }
+        } catch (...) { publisher_error = std::current_exception(); }
+        done.store(true);
+    });
+    bool associated = true;
+    std::size_t observed = 0;
+    start.store(true);
+    try {
+        do {
+            const auto response = request(concurrent, "GET", "state");
+            if (response.status != 200) { associated = false; break; }
+            const auto snapshot = Json::parse(response.body);
+            const auto& status = snapshot.at("status");
+            const auto sequence = status.at("frame_seq").get<std::uint64_t>();
+            if (sequence) {
+                ++observed;
+                const auto backend = sequence % 2 == 0 ? "a9-dlpu-tflite" : "opencv-cpu";
+                const auto& performance = status.at("performance");
+                associated = associated && performance.at("frame_seq") == sequence &&
+                    performance.at("detector_backend") == backend &&
+                    status.at("acceleration").at("detector_backend") == backend &&
+                    performance.at("detector_ms") == sequence + 10 &&
+                    performance.at("total_ms") == sequence + 100 &&
+                    status.at("inference_ms") == sequence + 100;
+            }
+            std::this_thread::yield();
+        } while (!done.load());
+    } catch (...) { reader_error = std::current_exception(); }
+    publisher.join();
+    if (publisher_error) std::rethrow_exception(publisher_error);
+    if (reader_error) std::rethrow_exception(reader_error);
+    require(observed > 0 && associated,
+            "Concurrent snapshots must never mix a frame sequence, backend or timing sample");
+}
 }  // namespace
 
 int main() {
@@ -681,6 +847,8 @@ int main() {
         test_profile_upload_groups_and_roundtrip();
         test_profile_rejections_and_transactionality();
         test_legacy_reference_suffix_migration();
+        test_acceleration_status_and_settings();
+        test_frame_backend_measurement_association();
         std::cout << "Passed " << checks << " runtime integration checks\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
