@@ -33,6 +33,12 @@ def collection(directory: Path, *, completed=True, saved_count=100, modified=100
     return directory
 
 
+def container_state(status="exited", exit_code=0, *, started=True):
+    return {"Status": status, "Running": status == "running", "ExitCode": exit_code,
+            "OOMKilled": False, "Error": "",
+            "StartedAt": "2026-12-12T01:00:00Z" if started else "0001-01-01T00:00:00Z"}
+
+
 class PreparationTests(unittest.TestCase):
     def test_default_selects_latest_completed_collection_not_newer_failed_attempt(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -126,7 +132,9 @@ class PreparationTests(unittest.TestCase):
             self.assertIsInstance(command, list)
             self.assertEqual(command[command.index("--network") + 1], "none")
             self.assertEqual(command[command.index("--platform") + 1], "linux/amd64")
-            self.assertIn("--rm", command)
+            self.assertEqual(command[1], "create")
+            self.assertNotIn("--rm", command)
+            self.assertIn("--pull=never", command)
             mounts = [command[index + 1] for index, value in enumerate(command) if value == "--mount"]
             self.assertEqual(len(mounts), 3)
             for source in (model, calibration, output):
@@ -286,9 +294,13 @@ class PreparationTests(unittest.TestCase):
 
             def docker_run(command, **kwargs):
                 commands.append((command, kwargs))
-                if "run" in command:
-                    raise subprocess.CalledProcessError(23, command)
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+                if command[1] == "create":
+                    text = "a" * 64
+                elif command[1] == "inspect":
+                    text = json.dumps(container_state(exit_code=23))
+                else:
+                    text = ""
+                return subprocess.CompletedProcess(command, 0, stdout=text, stderr="")
 
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.object(preparation, "PROJECT_ROOT", root), \
@@ -303,9 +315,125 @@ class PreparationTests(unittest.TestCase):
             self.assertNotIn("preparation complete", stdout.getvalue().lower())
             self.assertNotIn("Host conversion checks passed", stdout.getvalue())
             self.assertTrue(stderr.getvalue().strip())
-            self.assertTrue(any("run" in command for command, _ in commands))
+            self.assertTrue(any(command[1] == "start" for command, _ in commands))
+            self.assertFalse(any(command[1] in ("run", "attach", "wait", "rm") for command, _ in commands))
             self.assertTrue(all(not options.get("shell", False) for _, options in commands))
             self.assertEqual(len(list(calibration.glob("scene_*.jpg"))), 100)
+
+    def test_lifecycle_uses_bounded_create_start_inspect_calls_and_finite_logs(self):
+        identity = "b" * 64
+        commands = []
+        states = iter((container_state("running"), container_state()))
+
+        def docker_call(command, **kwargs):
+            commands.append((command, kwargs))
+            action = command[1]
+            if action == "create":
+                value = identity
+            elif action == "inspect":
+                value = json.dumps(next(states))
+            else:
+                value = "conversion output" if action == "logs" else ""
+            return subprocess.CompletedProcess(command, 0, stdout=value,
+                                               stderr="converter diagnostic" if action == "logs" else "")
+
+        output = io.StringIO()
+        with mock.patch.object(preparation.subprocess, "run", side_effect=docker_call), \
+                mock.patch.object(preparation.time, "sleep"), contextlib.redirect_stdout(output):
+            self.assertEqual(preparation.run_conversion(["docker", "create", "fixture-image"]), identity)
+        actions = [command[1] for command, _ in commands]
+        self.assertEqual(actions, ["create", "start", "inspect", "inspect", "logs"])
+        self.assertIn("--name", commands[0][0])
+        self.assertIn("--tail", commands[-1][0])
+        self.assertFalse(any("--follow" in command or "-f" in command for command, _ in commands))
+        self.assertTrue(all(0 < options["timeout"] < 60 for _, options in commands))
+        self.assertIn("Converter status: running", output.getvalue())
+        self.assertIn("converter diagnostic", output.getvalue(), "Container stderr must be visible in the finite log excerpt")
+
+    def test_start_timeout_stops_only_owned_container_and_preserves_it(self):
+        identity = "c" * 64
+        commands = []
+
+        def docker_call(command, **kwargs):
+            commands.append(command)
+            if command[1] == "start":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 0, stdout=identity if command[1] == "create" else "", stderr="")
+
+        with mock.patch.object(preparation.subprocess, "run", side_effect=docker_call), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Could not start.*45 seconds"):
+                preparation.run_conversion(["docker", "create", "fixture-image"])
+        self.assertEqual([command[1] for command in commands], ["create", "start", "stop", "logs"])
+        self.assertEqual(commands[2][-1], identity)
+        self.assertNotIn("rm", [command[1] for command in commands])
+
+    def test_created_state_with_default_zero_exit_code_is_never_success(self):
+        identity = "d" * 64
+        commands = []
+
+        def docker_call(command, **kwargs):
+            commands.append(command)
+            value = identity if command[1] == "create" else ""
+            if command[1] == "inspect":
+                value = json.dumps(container_state("created", started=False))
+            return subprocess.CompletedProcess(command, 0, stdout=value, stderr="")
+
+        with mock.patch.object(preparation.subprocess, "run", side_effect=docker_call), \
+                mock.patch.object(preparation, "DOCKER_TIMEOUT_SECONDS", 0.01), \
+                mock.patch.object(preparation.time, "monotonic", side_effect=[0, 1]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "has not started"):
+                preparation.run_conversion(["docker", "create", "fixture-image"])
+        self.assertIn("stop", [command[1] for command in commands])
+        self.assertNotIn("rm", [command[1] for command in commands])
+
+    def test_interrupt_stops_owned_conversion_and_retains_container(self):
+        identity = "e" * 64
+        commands = []
+
+        def docker_call(command, **kwargs):
+            commands.append(command)
+            if command[1] == "inspect":
+                raise KeyboardInterrupt
+            return subprocess.CompletedProcess(command, 0, stdout=identity if command[1] == "create" else "", stderr="")
+
+        with mock.patch.object(preparation.subprocess, "run", side_effect=docker_call), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                preparation.run_conversion(["docker", "create", "fixture-image"])
+        self.assertEqual([command[1] for command in commands], ["create", "start", "inspect", "stop", "logs"])
+        self.assertTrue(all(command[-1] == identity for command in commands[1:]))
+
+    def test_main_validates_candidate_before_removing_completed_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calibration = collection(root / "private/calibration-done")
+            model = root / "model.onnx"
+            model.write_bytes(b"public model fixture")
+            order = []
+            identity = "f" * 64
+
+            def validate(output):
+                order.append("validate")
+                if output.name == "bad":
+                    raise ValueError("Candidate validation failed")
+
+            for name, expected_result in (("good", 0), ("bad", 1)):
+                order.clear()
+                with self.subTest(name=name), \
+                        mock.patch.object(preparation, "PROJECT_ROOT", root), \
+                        mock.patch.object(preparation, "check_docker", return_value="docker"), \
+                        mock.patch.object(preparation, "ensure_model", return_value=model), \
+                        mock.patch.object(preparation, "create_context", return_value="fixture-image"), \
+                        mock.patch.object(preparation.subprocess, "run"), \
+                        mock.patch.object(preparation, "run_conversion", return_value=identity), \
+                        mock.patch.object(preparation, "validate_dlpu_candidate", side_effect=validate), \
+                        mock.patch.object(preparation, "remove_completed_container", side_effect=lambda *args: order.append("remove")), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    result = preparation.main(["--calibration-dir", str(calibration), "--output-dir", str(root / name)])
+                self.assertEqual(result, expected_result)
+                self.assertEqual(order, ["validate", "remove"] if name == "good" else ["validate"])
 
     def test_existing_output_stops_before_download_or_container_conversion(self):
         with tempfile.TemporaryDirectory() as temporary:
