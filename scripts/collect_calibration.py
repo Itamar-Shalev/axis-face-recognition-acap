@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect private full-scene JPEGs from a running Face Recognition Lab camera.
 
-Uses the existing read-only state/frame API, HTTPS and HTTP Digest authentication.
+Uses the existing read-only state/frame API and Basic or Digest over HTTPS.
 The password is prompted locally and is never saved or accepted as an argument.
 Images stay in the selected private folder. Nothing is uploaded by this script.
 The script checks JPEG dimensions and size; model preparation decodes the images.
@@ -105,7 +105,7 @@ class CameraClient:
     def __init__(self, origin: str, username: str, password: str, *, insecure: bool = False,
                  ca_file: Path | None = None, timeout: float = 10):
         self.origin = camera_origin(origin)
-        if not username or len(username) > 128 or any(ord(ch) < 32 for ch in username):
+        if not username or len(username) > 128 or ":" in username or any(ord(ch) < 32 for ch in username):
             raise ValueError("Enter a valid camera administrator username.")
         if insecure and ca_file is not None:
             raise ValueError("Choose a CA file or --insecure, not both.")
@@ -118,11 +118,14 @@ class CameraClient:
             context.verify_mode = ssl.CERT_NONE
         passwords = urllib.request.HTTPPasswordMgrWithDefaultRealm()
         passwords.add_password(None, self.origin + "/local/face_recognition/", username, password)
-        # No Basic authentication, environment proxy, redirect or global opener.
+        # AXIS OS 13 cameras can offer Basic-only authentication over HTTPS.
+        # Both handlers wait for a challenge; credentials stay scoped to this
+        # camera's app path. No environment proxy, redirect or global opener.
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirects(),
             urllib.request.HTTPSHandler(context=context),
             urllib.request.HTTPDigestAuthHandler(passwords),
+            urllib.request.HTTPBasicAuthHandler(passwords),
         )
 
     def _get(self, operation: str, *, sequence: int | None = None) -> bytes:
@@ -151,8 +154,10 @@ class CameraClient:
                     raise CameraError("content_type", "The camera returned an unexpected content type. Check that Face Recognition Lab is running.")
                 return read_bounded(response, maximum, self.timeout)
         except urllib.error.HTTPError as error:
-            if error.code in (401, 403):
-                raise CameraError("authentication", "Camera authentication failed. Use a camera administrator account that supports HTTP Digest authentication.") from None
+            if error.code == 401:
+                raise CameraError("authentication", "Camera authentication failed (HTTP 401). Check the camera administrator username and password. Basic and Digest over HTTPS are supported.") from None
+            if error.code == 403:
+                raise CameraError("authentication", "The camera denied access (HTTP 403). Check that this camera account has administrator access to Face Recognition Lab.") from None
             if error.code == 404 and operation == "frame":
                 raise CameraError("frame_expired", "The analyzed frame expired before download.", retryable=True) from None
             if error.code in (408, 429, 500, 502, 503, 504):
