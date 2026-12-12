@@ -1,0 +1,75 @@
+name: Verify model preparation container
+
+on:
+  pull_request:
+    paths:
+      - scripts/prepare_dlpu.py
+      - scripts/fetch_model.py
+      - scripts/build.py
+      - tools/artpec9/**
+      - .github/workflows/model-preparation.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-preparation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  converter-smoke:
+    name: Build and exercise the Linux converter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify container with synthetic diagnostic inputs only
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          from scripts.build import validate_dlpu_candidate
+          from scripts.fetch_model import ensure_model
+          from scripts.prepare_dlpu import check_docker, create_context
+
+          prep_root = Path.cwd()
+          docker = check_docker()
+          with tempfile.TemporaryDirectory(prefix="converter-smoke-", dir=os.environ["RUNNER_TEMP"]) as temporary:
+              scratch = Path(temporary)
+              context = scratch / "context"
+              image_tag = create_context(context, prep_root)
+              subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", image_tag, str(context)], check=True)
+              model = ensure_model(scratch / "public-model", "yunet")
+              output = scratch / "diagnostic-output"
+              output.mkdir()
+              subprocess.run([
+                  docker, "run", "--rm", "--platform", "linux/amd64", "--network", "none",
+                  "--mount", f"type=bind,source={model},target=/model/yunet.onnx,readonly",
+                  "--mount", f"type=bind,source={output},target=/output",
+                  "--workdir", "/output", image_tag,
+                  "--kind", "yunet", "--model", "/model/yunet.onnx",
+                  "--synthetic-calibration-smoke-only", "--output", "/output",
+              ], check=True)
+              report = json.loads((output / "yunet_candidate_report.json").read_text())
+              if (report["status"] != "synthetic_compile_smoke_only"
+                      or report["host_int8_inference_verified"] is not True
+                      or report["unquantized_float_tensor_count"] != 0
+                      or report["device_load_verified"] is not False):
+                  raise RuntimeError("Unexpected converter smoke report")
+              try:
+                  validate_dlpu_candidate(output)
+              except ValueError as error:
+                  if "synthetic" not in str(error).lower():
+                      raise
+              else:
+                  raise RuntimeError("A synthetic diagnostic model must not be accepted for packaging")
+              print("Conversion container passed. Synthetic outputs are discarded; no device inference or face accuracy is claimed.")
+          PY
