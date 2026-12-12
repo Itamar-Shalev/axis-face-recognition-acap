@@ -151,6 +151,76 @@ class PreparationTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 self.assertFalse(preparation.local_docker_endpoint(endpoint))
 
+    def test_docker_cli_on_path_takes_precedence_over_desktop_installations(self):
+        with mock.patch.object(preparation.shutil, "which", return_value="selected-docker"), \
+                mock.patch.object(preparation.sys, "platform", "win32"), \
+                mock.patch.object(preparation.Path, "is_file") as is_file:
+            self.assertEqual(preparation.find_docker_executable(), "selected-docker")
+            is_file.assert_not_called()
+
+    def test_windows_finds_all_user_docker_cli_without_path(self):
+        with tempfile.TemporaryDirectory(prefix="Docker installation ") as temporary:
+            root = Path(temporary)
+            executable = root / "Docker/Docker/resources/bin/docker.exe"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"fixture CLI")
+            for variable in ("ProgramW6432", "ProgramFiles"):
+                with self.subTest(variable=variable), \
+                        mock.patch.object(preparation.shutil, "which", return_value=None), \
+                        mock.patch.object(preparation.sys, "platform", "win32"), \
+                        mock.patch.dict(os.environ, {variable: str(root)}, clear=True):
+                    self.assertEqual(preparation.find_docker_executable(), str(executable))
+
+    def test_windows_finds_per_user_docker_cli_without_path(self):
+        with tempfile.TemporaryDirectory(prefix="Docker user installation ") as temporary:
+            root = Path(temporary)
+            executable = root / "Programs/DockerDesktop/resources/bin/docker.exe"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"fixture CLI")
+            with mock.patch.object(preparation.shutil, "which", return_value=None), \
+                    mock.patch.object(preparation.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root)}, clear=True):
+                self.assertEqual(preparation.find_docker_executable(), str(executable))
+
+    def test_missing_windows_cli_has_terminal_and_custom_install_guidance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # A directory named docker.exe is not an executable file.
+            (root / "Docker/Docker/resources/bin/docker.exe").mkdir(parents=True)
+            with mock.patch.object(preparation.shutil, "which", return_value=None), \
+                    mock.patch.object(preparation.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"ProgramW6432": str(root), "ProgramFiles": str(root),
+                                                 "LOCALAPPDATA": str(root)}, clear=True), \
+                    mock.patch.object(preparation.subprocess, "run") as run:
+                with self.assertRaises(RuntimeError) as error:
+                    preparation.check_docker()
+                self.assertIn("may already be installed", str(error.exception))
+                self.assertIn("reopen PowerShell", str(error.exception))
+                self.assertIn("custom Docker Desktop installation", str(error.exception))
+                run.assert_not_called()
+
+    def test_non_windows_does_not_probe_desktop_installation_paths(self):
+        with mock.patch.object(preparation.shutil, "which", return_value=None), \
+                mock.patch.object(preparation.sys, "platform", "linux"), \
+                mock.patch.object(preparation.Path, "is_file") as is_file, \
+                mock.patch.dict(os.environ, {"ProgramFiles": "irrelevant", "LOCALAPPDATA": "irrelevant"}, clear=True):
+            with self.assertRaises(RuntimeError):
+                preparation.find_docker_executable()
+            is_file.assert_not_called()
+
+    def test_docker_cli_directory_is_available_only_to_child_processes(self):
+        with tempfile.TemporaryDirectory(prefix="Docker tools ") as temporary:
+            executable = Path(temporary) / "bin/docker.exe"
+            parent_environment = {"PATH": "original-search-path", "KEEP_THIS_VALUE": "unchanged"}
+            result = subprocess.CompletedProcess([], 0, stdout="linux", stderr="")
+            with mock.patch.dict(os.environ, parent_environment, clear=True), \
+                    mock.patch.object(preparation.subprocess, "run", return_value=result) as run:
+                self.assertEqual(preparation._docker_text([str(executable), "info"], "failure"), "linux")
+                child_environment = run.call_args.kwargs["env"]
+                self.assertEqual(child_environment["PATH"], str(executable.parent) + os.pathsep + "original-search-path")
+                self.assertEqual(child_environment["KEEP_THIS_VALUE"], "unchanged")
+                self.assertEqual(dict(os.environ), parent_environment)
+
     def test_remote_docker_host_is_rejected_before_contacting_the_engine(self):
         for endpoint in ("tcp://remote.example:2376", "ssh://remote.example"):
             with self.subTest(endpoint=endpoint), \
