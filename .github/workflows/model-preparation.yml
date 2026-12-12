@@ -79,3 +79,61 @@ jobs:
               remove_completed_container(docker, container_id)
               print("Conversion container passed. Synthetic outputs are discarded; no device inference or face accuracy is claimed.")
           PY
+
+  native-windows-smoke:
+    name: Exercise the native Windows converter
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up 64-bit Python 3.12
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Verify native conversion with synthetic diagnostic inputs only
+        shell: python {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import tempfile
+
+          prep_root = Path.cwd()
+          sys.path.insert(0, str(prep_root))
+          from scripts.build import validate_dlpu_candidate
+          from scripts.fetch_model import ensure_model
+          from scripts.prepare_dlpu import prepare_native_environment, run_native_conversion
+
+          native_python = prepare_native_environment(prep_root, Path(sys.executable))
+          with tempfile.TemporaryDirectory(prefix="native-converter-smoke-", dir=os.environ["RUNNER_TEMP"]) as temporary:
+              scratch = Path(temporary)
+              model = ensure_model(scratch / "public-model", "yunet")
+              output = scratch / "diagnostic-output"
+              output.mkdir()
+              run_native_conversion([
+                  str(native_python), str(prep_root / "tools/artpec9/prepare_models.py"),
+                  "--kind", "yunet", "--model", str(model),
+                  "--synthetic-calibration-smoke-only", "--output", str(output),
+              ])
+              report = json.loads((output / "yunet_candidate_report.json").read_text())
+              if (report["status"] != "synthetic_compile_smoke_only"
+                      or report["host_int8_inference_verified"] is not True
+                      or report["unquantized_float_tensor_count"] != 0
+                      or report["device_load_verified"] is not False):
+                  raise RuntimeError("Unexpected native converter smoke report")
+              try:
+                  validate_dlpu_candidate(output)
+              except ValueError as error:
+                  if "synthetic" not in str(error).lower():
+                      raise
+              else:
+                  raise RuntimeError("A native synthetic diagnostic model must not be accepted for packaging")
+              print("Native Windows conversion passed. Synthetic outputs are discarded; no device inference or face accuracy is claimed.")
