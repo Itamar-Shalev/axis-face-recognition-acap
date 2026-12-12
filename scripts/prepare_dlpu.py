@@ -3,6 +3,7 @@
 
 The host needs only Python and a local Linux-container Docker engine. Dependencies
 are installed in a public-input-only image; conversion runs without networking.
+The resolved Docker CLI directory is added only to child-process PATH values.
 """
 
 from __future__ import annotations
@@ -140,17 +141,49 @@ def local_docker_endpoint(value: str) -> bool:
     return (value.startswith("npipe:////./pipe/") and len(value) > len("npipe:////./pipe/"))
 
 
+def docker_environment(executable: str) -> dict[str, str]:
+    """Let Docker find its helper executables without changing the parent PATH."""
+    environment = os.environ.copy()
+    cli_directory = str(Path(executable).expanduser().absolute().parent)
+    previous_path = environment.get("PATH", "")
+    environment["PATH"] = cli_directory + (os.pathsep + previous_path if previous_path else "")
+    return environment
+
+
 def _docker_text(command: list[str], failure: str) -> str:
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    result = subprocess.run(command, check=False, capture_output=True, text=True,
+                            env=docker_environment(command[0]))
     if result.returncode != 0:
         raise RuntimeError(failure)
     return result.stdout.strip()
 
 
-def check_docker() -> str:
+def find_docker_executable() -> str:
+    """Find the CLI without changing PATH or searching unrelated folders."""
     executable = shutil.which("docker")
-    if executable is None:
-        raise RuntimeError("Docker was not found. Install Docker Desktop, start its Linux-container engine, then retry.")
+    if executable is not None:
+        return executable
+    if sys.platform == "win32":
+        locations = (
+            ("ProgramW6432", "Docker/Docker/resources/bin/docker.exe"),
+            ("ProgramFiles", "Docker/Docker/resources/bin/docker.exe"),
+            ("LOCALAPPDATA", "Programs/DockerDesktop/resources/bin/docker.exe"),
+        )
+        for variable, relative in locations:
+            root = os.environ.get(variable, "").strip()
+            if root:
+                candidate = Path(root) / relative
+                if candidate.is_file():
+                    return str(candidate)
+    raise RuntimeError(
+        "The Docker command-line tool is not accessible to this terminal. Docker Desktop may already be installed. "
+        "Close and reopen PowerShell after installation, then retry. For a custom Docker Desktop installation, "
+        "make its resources/bin folder available on this terminal's PATH. If Desktop is not installed, install it first."
+    )
+
+
+def check_docker() -> str:
+    executable = find_docker_executable()
     override = os.environ.get("DOCKER_HOST", "").strip()
     if override and not local_docker_endpoint(override):
         raise RuntimeError("Remote Docker engines are not supported for private calibration. Select the local Docker Desktop context and remove the remote DOCKER_HOST setting.")
@@ -215,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Selected calibration folder: {calibration}", flush=True)
         print(f"Found {count} images with at least 100 distinct files. Scene variety still needs review.", flush=True)
         docker = check_docker()
+        print(f"Using Docker CLI: {docker}", flush=True)
         requested_output = args.output_dir
         if requested_output is None:
             name = "yunet-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
@@ -229,13 +263,14 @@ def main(argv: list[str] | None = None) -> int:
             context = Path(temporary) / "context"
             tag = create_context(context, PROJECT_ROOT)
             print("Preparing the cached Linux Python 3.12 converter image. The first build downloads dependencies.", flush=True)
-            subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", tag, str(context)], check=True)
+            subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", tag, str(context)],
+                           check=True, env=docker_environment(docker))
         output = validate_output(output, calibration)
         output.mkdir(parents=True, exist_ok=False)
         print("Converting locally with networking disabled; calibration images are read-only.", flush=True)
         command = conversion_command(tag, model, calibration, output)
         command[0] = docker
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env=docker_environment(docker))
         validate_dlpu_candidate(output)
         print(f"DLPU candidate preparation complete: {output}", flush=True)
         print("Created yunet_candidate_int8.tflite, yunet_candidate_report.json and yunet_runtime.json.", flush=True)
