@@ -12,6 +12,22 @@ The signed [0.2.4 release](https://github.com/Itamar-Shalev/axis-face-recognitio
 is the user-confirmed CPU baseline on Q1728, P3288-LVE and Q6355-LE with AXIS OS
 13.0.114. No DLPU measurement is inferred from that installation report.
 
+## Development preparation and camera installation
+
+Calibration prepares the numerical ranges of an already-trained detector for
+integer inference. It does not enroll an identity, associate a name with a face,
+or retrain the recognition gallery. The intended deployment is one calibrated,
+validated detector packaged in the signed EAP for compatible ARTPEC-9 cameras.
+Ordinary installation and adding people through the GUI do not require another
+calibration run, model conversion, package build or signature.
+
+The steps below are developer tools for preparing a **device-validation
+candidate**. A completed collection from one person in one room is useful for
+initial testing, but is not evidence that the candidate works across sites.
+A distributable candidate needs representative people, distances, lighting,
+poses and backgrounds, together with separate held-out scene checks. Each new
+site still needs suitable camera placement, image quality and operating settings.
+
 ## Implemented runtime
 
 | Component | Behavior |
@@ -88,6 +104,44 @@ repository's published files.
 
 ## 2. Convert the pinned YuNet locally
 
+### Windows: Docker Desktop launcher
+
+Install and start [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/)
+with its Linux container engine. From the project folder, use the existing host
+Python to launch the isolated Linux Python 3.12 conversion environment:
+
+```powershell
+py .\scripts\prepare_dlpu.py
+```
+
+The launcher selects the most recently completed collector output under
+`private/`, prints its path and checks the number of distinct images. Failed or
+interrupted collections are not selected automatically. To select a specific
+collection instead:
+
+```powershell
+py .\scripts\prepare_dlpu.py --calibration-dir .\private\calibration-20261212-020000
+```
+
+The date above is an example; use the actual directory printed by the collector
+or shown under `private/`. The launcher does not install TensorFlow into the
+Windows Python environment. It downloads the checksum-pinned public YuNet model
+and prepares a cached container image from an explicit public-code allowlist.
+The conversion container then runs with networking disabled, calibration images
+and the source model mounted read-only, and a separate writable output directory.
+Only a local Linux Docker engine is accepted. No calibration images, camera
+credentials or identity gallery enter the image build context.
+
+The first run downloads the Python container and pinned dependencies. Keep
+Docker Desktop running. Successful conversion prints `DLPU candidate preparation
+complete` and an exact output path under `private/dlpu-candidate/`. A new directory
+is used for each run so a failed conversion cannot be mistaken for an earlier
+successful candidate. The launcher validates the resulting model/report/contract
+using the same checks as the package builder. Camera compilation, accuracy and
+speed remain unverified at this point.
+
+### Linux: existing conversion environment
+
 The converter was exercised with Linux CPython 3.12. Use a separate environment;
 TensorFlow is a development dependency, not software installed on the camera.
 
@@ -130,7 +184,9 @@ artifacts. Random calibration inputs are not suitable for deployed face analysis
 ## 3. Build and sign a device-validation package
 
 Keep the candidate and calibration data local. Build with Docker and the exact
-vendor values for the signing account:
+vendor values for the signing account. If the Windows launcher created a dated
+directory, substitute its exact printed output path for the example candidate
+directory below:
 
 ```bash
 python3 scripts/build.py \
