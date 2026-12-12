@@ -435,6 +435,192 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(result, expected_result)
                 self.assertEqual(order, ["validate", "remove"] if name == "good" else ["validate"])
 
+    def test_native_python_discovery_uses_installed_312_without_auto_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "Python312/python.exe"
+            executable.parent.mkdir()
+            executable.write_bytes(b"interpreter fixture")
+            calls = []
+            parent = {"PYLAUNCHER_ALLOW_INSTALL": "1", "PYLAUNCHER_ALWAYS_INSTALL": "1",
+                      "PYTHON_MANAGER_AUTOMATIC_INSTALL": "true", "PYTHONPATH": "unrelated"}
+
+            def probe(command, **options):
+                calls.append((command, options))
+                version = [3, 12] if command[:2] == ["py.exe", "-3.12"] else [3, 14]
+                result = {"version": version, "implementation": "CPython", "bits": 64,
+                          "platform": "win-amd64", "executable": str(executable), "prefix": str(executable.parent),
+                          "base_prefix": str(executable.parent)}
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result), stderr="")
+
+            with mock.patch.dict(os.environ, parent, clear=True), \
+                    mock.patch.object(preparation.shutil, "which", return_value="py.exe"), \
+                    mock.patch.object(preparation.subprocess, "run", side_effect=probe):
+                self.assertEqual(preparation.find_native_python(), str(executable))
+                self.assertEqual(dict(os.environ), parent)
+            self.assertEqual(len(calls), 2)
+            for command, options in calls:
+                self.assertNotIn("exec", command)
+                self.assertLess(options["timeout"], 60)
+                self.assertEqual(options["env"]["PYTHON_MANAGER_AUTOMATIC_INSTALL"], "false")
+                self.assertNotIn("PYLAUNCHER_ALLOW_INSTALL", options["env"])
+                self.assertNotIn("PYLAUNCHER_ALWAYS_INSTALL", options["env"])
+                self.assertNotIn("PYTHONPATH", options["env"])
+
+    def test_native_rejects_wrong_python_version_architecture_or_implementation(self):
+        for version, bits, implementation, architecture in (([3, 14], 64, "CPython", "win-amd64"),
+                                                            ([3, 12], 32, "CPython", "win32"),
+                                                            ([3, 12], 64, "PyPy", "win-amd64"),
+                                                            ([3, 12], 64, "CPython", "win-arm64")):
+            response = {"version": version, "bits": bits, "implementation": implementation, "platform": architecture}
+            with self.subTest(version=version, bits=bits, implementation=implementation, architecture=architecture), \
+                    mock.patch.object(preparation.sys, "platform", "win32"), \
+                    mock.patch.object(preparation.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(response), stderr="")):
+                with self.assertRaisesRegex(RuntimeError, "Install the Python 3.12 x64 runtime"):
+                    preparation.find_native_python(Path("explicit-python.exe"))
+
+    def test_native_dependencies_only_install_into_verified_isolated_venv(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            requirements = root / "project/tools/artpec9/requirements.txt"
+            requirements.parent.mkdir(parents=True)
+            requirements.write_text("tensorflow-cpu==2.19.0\n", encoding="utf-8")
+            steps = []
+            state = {}
+
+            def step(command, phase, timeout):
+                steps.append(command)
+                if "venv" in command:
+                    folder = Path(command[-1])
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+                    state["folder"] = folder
+
+            def info(command):
+                return {"prefix": str(state["folder"]), "base_prefix": str(root / "base")}
+
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "local")}), \
+                    mock.patch.object(preparation.sys, "platform", "win32"), \
+                    mock.patch.object(preparation, "find_native_python", return_value="base-python312.exe"), \
+                    mock.patch.object(preparation, "_run_native_step", side_effect=step), \
+                    mock.patch.object(preparation, "_python_info", side_effect=info), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                executable = preparation.prepare_native_environment(root / "project")
+            self.assertEqual(executable, state["folder"] / "Scripts/python.exe")
+            pip = steps[1]
+            self.assertEqual(pip[0], str(executable))
+            self.assertEqual(pip[pip.index("-r") + 1], str(requirements))
+            self.assertIn("--isolated", pip)
+            self.assertIn("--require-virtualenv", pip)
+            self.assertIn("--only-binary=:all:", pip)
+            self.assertNotIn("--user", pip)
+
+    def test_native_nonisolated_environment_is_rejected_before_pip(self):
+        for shared_prefix, system_packages in ((True, False), (False, True)):
+            with self.subTest(shared_prefix=shared_prefix, system_packages=system_packages), \
+                    tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                requirements = root / "tools/artpec9/requirements.txt"
+                requirements.parent.mkdir(parents=True)
+                requirements.write_text("numpy==2.1.3\n", encoding="utf-8")
+                steps = []
+                state = {}
+
+                def step(command, phase, timeout):
+                    steps.append(command)
+                    folder = Path(command[-1])
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "pyvenv.cfg").write_text(f"include-system-site-packages = {str(system_packages).lower()}\n", encoding="utf-8")
+                    state["folder"] = folder
+
+                def info(command):
+                    return {"prefix": str(state["folder"]),
+                            "base_prefix": str(state["folder"] if shared_prefix else root / "base")}
+
+                with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "local")}), \
+                        mock.patch.object(preparation, "find_native_python", return_value="base-python312.exe"), \
+                        mock.patch.object(preparation, "_run_native_step", side_effect=step), \
+                        mock.patch.object(preparation, "_python_info", side_effect=info), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError, "not an isolated virtual environment"):
+                        preparation.prepare_native_environment(root)
+                self.assertEqual(len(steps), 1, "An invalid environment must never receive a pip installation")
+
+    def test_native_runner_reports_progress_and_inherits_both_output_streams(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired(["python", "converter.py"], 15), 0]
+        output = io.StringIO()
+        with mock.patch.object(preparation.subprocess, "Popen", return_value=process) as launch, \
+                contextlib.redirect_stdout(output):
+            preparation.run_native_conversion(["venv python.exe", "converter.py"])
+        self.assertIn("still running", output.getvalue())
+        self.assertEqual(launch.call_args.args[0], ["venv python.exe", "converter.py"])
+        self.assertNotIn("stdout", launch.call_args.kwargs)
+        self.assertNotIn("stderr", launch.call_args.kwargs)
+        self.assertEqual(launch.call_args.kwargs["env"]["PYTHONUNBUFFERED"], "1")
+        process.terminate.assert_not_called()
+
+    def test_native_interrupt_terminates_only_its_child_process(self):
+        process = mock.Mock()
+        process.wait.side_effect = [KeyboardInterrupt, 0]
+        process.poll.return_value = None
+        with mock.patch.object(preparation.subprocess, "Popen", return_value=process), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                preparation.run_native_conversion(["venv-python.exe", "converter.py"])
+        process.terminate.assert_called_once_with()
+        process.kill.assert_not_called()
+        self.assertEqual(process.wait.call_args.kwargs["timeout"], 5)
+
+    def test_native_failure_and_deadline_never_return_success(self):
+        for timed_out in (False, True):
+            process = mock.Mock()
+            process.wait.return_value = 0 if timed_out else 23
+            process.poll.return_value = None if timed_out else 23
+            with self.subTest(timed_out=timed_out), \
+                    mock.patch.object(preparation.subprocess, "Popen", return_value=process), \
+                    mock.patch.object(preparation.time, "monotonic", side_effect=[0, 61 if timed_out else 0]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "exceeded" if timed_out else "exit code 23"):
+                    preparation._run_native_step(["venv-python.exe", "converter.py"], "Native conversion", 60)
+            if timed_out:
+                process.terminate.assert_called_once_with()
+            else:
+                process.terminate.assert_not_called()
+
+    def test_native_main_bypasses_docker_and_validates_only_successful_conversion(self):
+        with tempfile.TemporaryDirectory(prefix="native project ") as temporary:
+            root = Path(temporary)
+            calibration = collection(root / "private/calibration-done")
+            model = root / "model.onnx"
+            model.write_bytes(b"public model fixture")
+            python = root / "isolated environment/Scripts/python.exe"
+            for failed in (False, True):
+                output = root / ("failed" if failed else "complete")
+                with self.subTest(failed=failed), \
+                        mock.patch.object(preparation, "PROJECT_ROOT", root), \
+                        mock.patch.object(preparation, "check_docker") as docker, \
+                        mock.patch.object(preparation, "prepare_native_environment", return_value=python), \
+                        mock.patch.object(preparation, "ensure_model", return_value=model), \
+                        mock.patch.object(preparation, "run_native_conversion", side_effect=RuntimeError("Native conversion failed") if failed else None) as convert, \
+                        mock.patch.object(preparation, "validate_dlpu_candidate") as validate, \
+                        mock.patch.object(preparation, "remove_completed_container") as remove, \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    result = preparation.main(["--native", "--calibration-dir", str(calibration), "--output-dir", str(output)])
+                self.assertEqual(result, 1 if failed else 0)
+                docker.assert_not_called()
+                remove.assert_not_called()
+                command = convert.call_args.args[0]
+                self.assertEqual(command[0], str(python))
+                self.assertEqual(command[command.index("--model") + 1], str(model))
+                self.assertEqual(command[command.index("--calibration-dir") + 1], str(calibration))
+                self.assertNotIn("--synthetic-calibration-smoke-only", command)
+                if failed:
+                    validate.assert_not_called()
+                else:
+                    validate.assert_called_once_with(output)
+                self.assertEqual(len(list(calibration.glob("scene_*.jpg"))), 100)
+
     def test_existing_output_stops_before_download_or_container_conversion(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
