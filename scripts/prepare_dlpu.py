@@ -4,6 +4,7 @@
 The host needs only Python and a local Linux-container Docker engine. Dependencies
 are installed in a public-input-only image; conversion runs without networking.
 The resolved Docker CLI directory is added only to child-process PATH values.
+Container startup and status checks use bounded calls without streaming attach/wait.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 if __package__:
@@ -33,6 +35,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODEL_FILENAME = "face_detection_yunet_2023mar.onnx"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 CONTEXT_FILES = ("prepare_models.py", "runtime_contract.py", "requirements.txt")
+DOCKER_TIMEOUT_SECONDS = 45
+CONVERSION_TIMEOUT_SECONDS = 120 * 60
+POLL_INTERVAL_SECONDS = 2
+PROGRESS_INTERVAL_SECONDS = 15
 DOCKERFILE = """FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 \\
@@ -150,12 +156,17 @@ def docker_environment(executable: str) -> dict[str, str]:
     return environment
 
 
-def _docker_text(command: list[str], failure: str) -> str:
-    result = subprocess.run(command, check=False, capture_output=True, text=True,
-                            env=docker_environment(command[0]))
+def _docker_text(command: list[str], failure: str, *, include_stderr: bool = False) -> str:
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=DOCKER_TIMEOUT_SECONDS,
+                                env=docker_environment(command[0]))
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{failure} Docker did not respond within {DOCKER_TIMEOUT_SECONDS} seconds.") from error
     if result.returncode != 0:
-        raise RuntimeError(failure)
-    return result.stdout.strip()
+        details = (result.stderr or result.stdout or "").strip()[-2000:]
+        raise RuntimeError(f"{failure}\n{details}" if details else failure)
+    return (result.stdout + ("\n" + result.stderr if include_stderr else "")).strip()
 
 
 def find_docker_executable() -> str:
@@ -225,7 +236,7 @@ def conversion_command(image_tag: str, model: Path, calibration: Path, output: P
     calibration = _directory(calibration)
     output = _plain_path(output)
     return [
-        "docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none",
+        "docker", "create", "--pull=never", "--platform", "linux/amd64", "--network", "none",
         "--mount", f"type=bind,source={model},target=/model/yunet.onnx,readonly",
         "--mount", f"type=bind,source={calibration},target=/calibration,readonly",
         "--mount", f"type=bind,source={output},target=/output",
@@ -233,6 +244,99 @@ def conversion_command(image_tag: str, model: Path, calibration: Path, output: P
         "--kind", "yunet", "--model", "/model/yunet.onnx",
         "--calibration-dir", "/calibration", "--output", "/output",
     ]
+
+
+def _print_container_logs(docker: str, container_id: str) -> None:
+    """Fetch a finite log excerpt; unavailable logs do not conceal the exit state."""
+    print(f"Reading final converter logs: {container_id[:12]}", flush=True)
+    try:
+        logs = _docker_text([docker, "logs", "--tail", "80", container_id],
+                            f"Could not read converter logs for {container_id}.", include_stderr=True)
+        if logs:
+            print(logs[-16000:], flush=True)
+    except (OSError, RuntimeError) as error:
+        print(f"Converter log warning: {error}", file=sys.stderr, flush=True)
+
+
+def remove_completed_container(docker: str, container_id: str) -> None:
+    """Remove only the caller's completed container after output validation."""
+    try:
+        _docker_text([docker, "rm", container_id], f"Could not remove completed converter container {container_id}.")
+    except (OSError, RuntimeError) as error:
+        print(f"Cleanup warning: {error} Output files have been retained.", file=sys.stderr, flush=True)
+
+
+def run_conversion(command: list[str]) -> str:
+    """Create, start, and poll an owned container; return its ID after exit code 0.
+
+    Callers validate the output before remove_completed_container. Failed or
+    interrupted containers are retained for inspection, with a bounded stop
+    attempt if startup was requested. No Docker attach or wait API is used.
+    """
+    if len(command) < 2 or command[1] != "create":
+        raise ValueError("Conversion requires an explicit Docker create command.")
+    docker = command[0]
+    name = "axis-face-dlpu-" + secrets.token_hex(8)
+    create_command = command[:2] + ["--name", name] + command[2:]
+    container_id = ""
+    start_requested = False
+    completed = False
+    logs_printed = False
+    print(f"Creating converter container: {name}", flush=True)
+    try:
+        identity = _docker_text(create_command, f"Could not create converter container {name}.")
+        if len(identity) != 64 or any(character not in "0123456789abcdef" for character in identity):
+            raise RuntimeError(f"Docker returned an invalid container ID. Check container {name} in Docker Desktop.")
+        container_id = identity
+        print(f"Starting converter container: {name} ({container_id[:12]})", flush=True)
+        start_requested = True
+        _docker_text([docker, "start", container_id], f"Could not start converter container {name}.")
+        began = time.monotonic()
+        next_progress = began
+        while True:
+            response = _docker_text([docker, "inspect", "--format", "{{json .State}}", container_id],
+                                    f"Could not read converter state for {name}.")
+            state = json.loads(response)
+            if not isinstance(state, dict):
+                raise RuntimeError(f"Docker returned an invalid state for {name}.")
+            status = state.get("Status")
+            elapsed = time.monotonic() - began
+            if status == "exited":
+                completed = True
+                break
+            if status not in ("created", "running"):
+                raise RuntimeError(f"Converter container {name} cannot continue: state={status!r}.")
+            if status == "created" and elapsed >= DOCKER_TIMEOUT_SECONDS:
+                raise RuntimeError(f"Converter container {name} has not started after {DOCKER_TIMEOUT_SECONDS} seconds.")
+            if elapsed >= CONVERSION_TIMEOUT_SECONDS:
+                raise RuntimeError(f"Converter container {name} exceeded the {CONVERSION_TIMEOUT_SECONDS // 60}-minute conversion limit.")
+            if time.monotonic() >= next_progress:
+                print(f"Converter status: {status}; elapsed {int(elapsed)} seconds. Waiting for completion.", flush=True)
+                next_progress = time.monotonic() + PROGRESS_INTERVAL_SECONDS
+            time.sleep(POLL_INTERVAL_SECONDS)
+        logs_printed = True
+        _print_container_logs(docker, container_id)
+        started = state.get("StartedAt")
+        if (state.get("Running") is not False or type(state.get("ExitCode")) is not int
+                or state["ExitCode"] != 0 or state.get("OOMKilled") or state.get("Error")
+                or not isinstance(started, str) or not started or started.startswith("0001-")):
+            raise RuntimeError(f"Converter container {name} did not finish successfully: exit={state.get('ExitCode')!r}, "
+                               f"OOMKilled={state.get('OOMKilled')!r}, error={state.get('Error')!r}.")
+        return container_id
+    except (Exception, KeyboardInterrupt):
+        if container_id:
+            if start_requested and not completed:
+                print(f"Stopping this converter container: {name}", file=sys.stderr, flush=True)
+                try:
+                    _docker_text([docker, "stop", "--time", "5", container_id],
+                                 f"Could not stop converter container {name}.")
+                except (OSError, RuntimeError) as error:
+                    print(f"Stop warning: {error}", file=sys.stderr, flush=True)
+            if not logs_printed:
+                _print_container_logs(docker, container_id)
+            print(f"Container retained for diagnosis: {name} ({container_id[:12]}). Output files were not removed.",
+                  file=sys.stderr, flush=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -264,14 +368,20 @@ def main(argv: list[str] | None = None) -> int:
             tag = create_context(context, PROJECT_ROOT)
             print("Preparing the cached Linux Python 3.12 converter image. The first build downloads dependencies.", flush=True)
             subprocess.run([docker, "build", "--platform=linux/amd64", "--tag", tag, str(context)],
-                           check=True, env=docker_environment(docker))
+                           check=True, env=docker_environment(docker), timeout=60 * 60)
         output = validate_output(output, calibration)
         output.mkdir(parents=True, exist_ok=False)
         print("Converting locally with networking disabled; calibration images are read-only.", flush=True)
         command = conversion_command(tag, model, calibration, output)
         command[0] = docker
-        subprocess.run(command, check=True, env=docker_environment(docker))
-        validate_dlpu_candidate(output)
+        container_id = run_conversion(command)
+        try:
+            validate_dlpu_candidate(output)
+        except (Exception, KeyboardInterrupt):
+            print(f"Candidate validation did not complete. Container retained: {container_id}. Output: {output}",
+                  file=sys.stderr, flush=True)
+            raise
+        remove_completed_container(docker, container_id)
         print(f"DLPU candidate preparation complete: {output}", flush=True)
         print("Created yunet_candidate_int8.tflite, yunet_candidate_report.json and yunet_runtime.json.", flush=True)
         print("Host conversion checks passed. Camera DLPU loading, accuracy and performance are not yet verified.", flush=True)
@@ -281,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except subprocess.CalledProcessError as error:
         print(f"Preparation failed: Docker exited with code {error.returncode}. Check the error lines above. No candidate has been accepted.", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print("Preparation failed: the Docker image build exceeded its one-hour limit. No candidate has been accepted.", file=sys.stderr)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Preparation failed: {error}", file=sys.stderr)
     return 1
