@@ -114,6 +114,15 @@ Python to launch the isolated Linux Python 3.12 conversion environment:
 py .\scripts\prepare_dlpu.py
 ```
 
+On Windows, the launcher looks for the Docker CLI in `PATH` first, then in the
+standard Docker Desktop installation folders for all users and the current user.
+An older PowerShell window can have a stale `PATH` even while Docker Desktop is
+open. The fallback uses the existing `docker.exe` directly and includes its
+directory in the Docker child process's `PATH` so credential helpers are also
+available. It does not change the Windows environment. For a custom installation
+outside those folders, reopen the terminal after installation or add that installation's `resources\bin`
+directory to the terminal's `PATH`.
+
 The launcher selects the most recently completed collector output under
 `private/`, prints its path and checks the number of distinct images. Failed or
 interrupted collections are not selected automatically. To select a specific
