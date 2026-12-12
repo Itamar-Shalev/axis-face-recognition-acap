@@ -1,0 +1,261 @@
+"""Exercise local DLPU preparation boundaries without Docker or private photos."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import prepare_dlpu as preparation
+
+
+def image_files(directory: Path, count: int = 100, *, distinct: bool = True) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        # These are byte-uniqueness fixtures, not real images. The converter
+        # separately decodes images and performs actual numerical checks.
+        data = f"synthetic fixture {index if distinct else 0}".encode()
+        (directory / f"scene_{index:04d}.jpg").write_bytes(data)
+
+
+def collection(directory: Path, *, completed=True, saved_count=100, modified=1000) -> Path:
+    image_files(directory, saved_count)
+    report = directory / "collection_report.json"
+    report.write_text(json.dumps({"completed": completed, "saved_count": saved_count}), encoding="utf-8")
+    os.utime(report, (modified, modified))
+    return directory
+
+
+class PreparationTests(unittest.TestCase):
+    def test_default_selects_latest_completed_collection_not_newer_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            collection(root / "private/calibration-old", modified=1000)
+            expected = collection(root / "private/calibration-good", modified=2000)
+            collection(root / "private/calibration-failed", completed=False, saved_count=4, modified=3000)
+            broken = root / "private/calibration-broken"
+            broken.mkdir()
+            (broken / "collection_report.json").write_text("not JSON", encoding="utf-8")
+            self.assertEqual(preparation.select_calibration(root), expected.resolve())
+
+    def test_missing_completed_collection_is_an_actionable_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            collection(root / "private/calibration-failed", completed=False, saved_count=4)
+            with self.assertRaises((ValueError, RuntimeError)):
+                preparation.select_calibration(root)
+
+    def test_image_count_and_duplicate_gate_do_not_accept_renamed_copies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image_files(root / "too-few", 99)
+            image_files(root / "duplicates", 100, distinct=False)
+            image_files(root / "valid", 100)
+            for folder in ("too-few", "duplicates"):
+                with self.subTest(folder=folder), self.assertRaises(ValueError):
+                    preparation.validate_images(root / folder)
+            self.assertEqual(preparation.validate_images(root / "valid"), 100)
+
+    def test_symlink_cannot_expand_the_calibration_mount_to_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image_files(root / "calibration", 100)
+            secret = root / "unrelated.jpg"
+            secret.write_bytes(b"private unrelated content")
+            (root / "calibration/linked.jpg").symlink_to(secret)
+            with self.assertRaises(ValueError):
+                preparation.validate_images(root / "calibration")
+
+    def test_outputs_never_reuse_old_candidate_or_write_inside_calibration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "calibration"
+            source.mkdir()
+            previous = root / "previous"
+            previous.mkdir()
+            sentinel = previous / "yunet_candidate_int8.tflite"
+            sentinel.write_bytes(b"previous valid candidate must survive")
+            for output in (source, source / "nested/output", previous):
+                with self.subTest(output=output), self.assertRaises(ValueError):
+                    preparation.validate_output(output, source)
+            new_output = root / "private/new-candidate"
+            self.assertEqual(preparation.validate_output(new_output, source), new_output.resolve())
+            self.assertFalse(new_output.exists(), "Validation must not create a candidate directory")
+            self.assertEqual(sentinel.read_bytes(), b"previous valid candidate must survive")
+
+    def test_context_contains_only_explicit_public_conversion_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "project"
+            tool_directory = root / "tools/artpec9"
+            tool_directory.mkdir(parents=True)
+            expected_names = {"prepare_models.py", "runtime_contract.py", "requirements.txt", "Dockerfile"}
+            for filename in expected_names - {"Dockerfile"}:
+                (tool_directory / filename).write_text("public conversion fixture\n", encoding="utf-8")
+            (tool_directory / "unlisted.txt").write_text("must not be copied", encoding="utf-8")
+            collection(root / "private/calibration", saved_count=100)
+            (root / "private/gallery.json").write_text('{"people":["private identity"]}', encoding="utf-8")
+            context = Path(temporary) / "context"
+            context.mkdir()
+            tag = preparation.create_context(context, root)
+            copied = [path for path in context.rglob("*") if path.is_file()]
+            self.assertEqual({path.name for path in copied}, expected_names)
+            self.assertEqual(len(copied), len(expected_names))
+            combined = b"\n".join(path.read_bytes() for path in copied)
+            self.assertNotIn(b"private identity", combined)
+            self.assertNotIn(b"synthetic fixture", combined)
+            self.assertNotIn(b"must not be copied", combined)
+            self.assertTrue(tag.startswith("axis-face-dlpu-converter:"))
+
+    def test_conversion_is_offline_and_inputs_are_read_only_with_spaces_preserved(self):
+        with tempfile.TemporaryDirectory(prefix="dlpu space ") as temporary:
+            root = Path(temporary)
+            model = root / "public model.onnx"
+            calibration = root / "private scene images"
+            output = root / "new model output"
+            model.write_bytes(b"public model fixture")
+            calibration.mkdir()
+            output.mkdir()
+            command = preparation.conversion_command("axis-face-dlpu-converter:test", model, calibration, output)
+            self.assertIsInstance(command, list)
+            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertEqual(command[command.index("--platform") + 1], "linux/amd64")
+            self.assertIn("--rm", command)
+            mounts = [command[index + 1] for index, value in enumerate(command) if value == "--mount"]
+            self.assertEqual(len(mounts), 3)
+            for source in (model, calibration, output):
+                matching = [value for value in mounts if f"source={source}" in value or f"src={source}" in value]
+                self.assertEqual(len(matching), 1, f"Source path was split, omitted, or mounted more than once: {source}")
+                readonly = "readonly" in matching[0].split(",") or "ro" in matching[0].split(",")
+                self.assertEqual(readonly, source != output)
+            self.assertNotIn("--privileged", command)
+            self.assertNotIn("--network=host", command)
+
+    def test_ambiguous_comma_in_bind_source_fails_before_docker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(ValueError):
+                preparation.conversion_command("axis-face-dlpu-converter:test", root / "model.onnx", root / "photos,other", root / "output")
+
+    def test_only_local_docker_endpoints_are_accepted(self):
+        for endpoint in ("unix:///var/run/docker.sock", "npipe:////./pipe/dockerDesktopLinuxEngine"):
+            with self.subTest(endpoint=endpoint):
+                self.assertTrue(preparation.local_docker_endpoint(endpoint))
+        for endpoint in ("tcp://remote.example:2376", "ssh://remote.example", "https://remote.example", "npipe:////remote/pipe/docker_engine", ""):
+            with self.subTest(endpoint=endpoint):
+                self.assertFalse(preparation.local_docker_endpoint(endpoint))
+
+    def test_remote_docker_host_is_rejected_before_contacting_the_engine(self):
+        for endpoint in ("tcp://remote.example:2376", "ssh://remote.example"):
+            with self.subTest(endpoint=endpoint), \
+                    mock.patch.dict(os.environ, {"DOCKER_HOST": endpoint}, clear=True), \
+                    mock.patch.object(preparation.shutil, "which", return_value="docker"), \
+                    mock.patch.object(preparation.subprocess, "run") as run:
+                with self.assertRaises((ValueError, RuntimeError)):
+                    preparation.check_docker()
+                self.assertFalse(any("info" in call.args[0] for call in run.call_args_list))
+
+    def test_remote_context_is_rejected_before_engine_info(self):
+        commands = []
+
+        def docker_metadata(command, **kwargs):
+            commands.append(command)
+            value = "remote-context" if "show" in command else "ssh://remote.example"
+            return subprocess.CompletedProcess(command, 0, stdout=value, stderr="")
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(preparation.shutil, "which", return_value="docker"), \
+                mock.patch.object(preparation.subprocess, "run", side_effect=docker_metadata):
+            with self.assertRaises((ValueError, RuntimeError)):
+                preparation.check_docker()
+        self.assertFalse(any("info" in command for command in commands))
+
+    def test_local_linux_engine_works_and_windows_engine_is_rejected(self):
+        for endpoint, operating_system, allowed in (
+            ("unix:///var/run/docker.sock", "linux", True),
+            ("npipe:////./pipe/dockerDesktopLinuxEngine", "linux", True),
+            ("npipe:////./pipe/docker_engine", "windows", False),
+        ):
+            def docker_metadata(command, **kwargs):
+                if "info" in command:
+                    value = operating_system
+                elif "show" in command:
+                    value = "desktop-linux"
+                else:
+                    value = endpoint
+                return subprocess.CompletedProcess(command, 0, stdout=value, stderr="")
+
+            with self.subTest(endpoint=endpoint, operating_system=operating_system), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(preparation.shutil, "which", return_value="docker"), \
+                    mock.patch.object(preparation.subprocess, "run", side_effect=docker_metadata):
+                if allowed:
+                    self.assertEqual(preparation.check_docker(), "docker")
+                else:
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        preparation.check_docker()
+
+    def test_failed_container_cannot_be_reported_as_a_successful_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tool_directory = root / "tools/artpec9"
+            tool_directory.mkdir(parents=True)
+            for filename in ("prepare_models.py", "runtime_contract.py", "requirements.txt"):
+                (tool_directory / filename).write_text("public fixture\n", encoding="utf-8")
+            calibration = collection(root / "private/calibration-done")
+            output = root / "private/dlpu-candidate/new-run"
+            model = root / "model.onnx"
+            model.write_bytes(b"public model fixture")
+            commands = []
+
+            def docker_run(command, **kwargs):
+                commands.append((command, kwargs))
+                if "run" in command:
+                    raise subprocess.CalledProcessError(23, command)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(preparation, "PROJECT_ROOT", root), \
+                    mock.patch.object(preparation, "check_docker", return_value="docker"), \
+                    mock.patch.object(preparation, "ensure_model", return_value=model), \
+                    mock.patch.object(preparation, "validate_dlpu_candidate") as validate, \
+                    mock.patch.object(preparation.subprocess, "run", side_effect=docker_run), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                result = preparation.main(["--calibration-dir", str(calibration), "--output-dir", str(output)])
+            self.assertNotEqual(result, 0)
+            validate.assert_not_called()
+            self.assertNotIn("preparation complete", stdout.getvalue().lower())
+            self.assertNotIn("Host conversion checks passed", stdout.getvalue())
+            self.assertTrue(stderr.getvalue().strip())
+            self.assertTrue(any("run" in command for command, _ in commands))
+            self.assertTrue(all(not options.get("shell", False) for _, options in commands))
+            self.assertEqual(len(list(calibration.glob("scene_*.jpg"))), 100)
+
+    def test_existing_output_stops_before_download_or_container_conversion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calibration = collection(root / "private/calibration-done")
+            output = root / "private/dlpu-candidate/existing"
+            output.mkdir(parents=True)
+            sentinel = output / "yunet_candidate_int8.tflite"
+            sentinel.write_bytes(b"previous candidate")
+            with mock.patch.object(preparation, "PROJECT_ROOT", root), \
+                    mock.patch.object(preparation, "check_docker", return_value="docker"), \
+                    mock.patch.object(preparation, "ensure_model") as ensure, \
+                    mock.patch.object(preparation.subprocess, "run") as run, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                result = preparation.main(["--calibration-dir", str(calibration), "--output-dir", str(output)])
+            self.assertNotEqual(result, 0)
+            ensure.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(sentinel.read_bytes(), b"previous candidate")
+
+
+if __name__ == "__main__":
+    unittest.main()
