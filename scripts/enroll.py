@@ -10,10 +10,12 @@ private/gallery.json to the ACAP's localdata directory and restart the app.
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import glob
 import json
 import math
 import os
+import re
 import secrets
 from pathlib import Path
 import sys
@@ -26,9 +28,9 @@ from fetch_model import MODEL_SHA256, ensure_models
 ROOT = Path(__file__).resolve().parents[1]
 MAX_GALLERY_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
-MAX_PEOPLE = 100
+MAX_PEOPLE = 1000
 MAX_TEMPLATES_PER_PERSON = 20
-MAX_TOTAL_TEMPLATES = 500
+MAX_TOTAL_TEMPLATES = 2000
 MAX_DIMENSION = 4096
 MAX_REFERENCE_EDGE = 1600
 MAX_DETECTION_EDGE = 640
@@ -66,7 +68,7 @@ def validate_gallery(data: Any) -> dict[str, Any]:
         raise ValueError("embedding_dimension must be an integer in [1, 4096]")
     people = data.get("people")
     if not isinstance(people, list) or len(people) > MAX_PEOPLE:
-        raise ValueError("Gallery must contain a people list of at most 100 people")
+        raise ValueError("Gallery must contain a people list of at most 1000 people")
     groups = data.get("groups", [])
     if not isinstance(groups, list) or len(groups) > 50:
         raise ValueError("Gallery may contain at most 50 groups")
@@ -79,6 +81,9 @@ def validate_gallery(data: Any) -> dict[str, Any]:
         folded = name.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
         if group["id"] in group_ids or folded in group_names:
             raise ValueError("Group names and identifiers must be unique")
+        color = group.get("color", "#3985ff")
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            raise ValueError("Group color must use #RRGGBB")
         group_ids.add(group["id"])
         group_names.add(folded)
     names: set[str] = set()
@@ -90,6 +95,17 @@ def validate_gallery(data: Any) -> dict[str, Any]:
         if not isinstance(person, dict):
             raise ValueError("Each person must be an object")
         name = validate_name(person.get("name"))
+        if not isinstance(person.get("enabled", True), bool):
+            raise ValueError("Enabled must be a boolean")
+        notes = person.get("notes", "")
+        if not isinstance(notes, str) or len(notes.encode("utf-8")) > 1024:
+            raise ValueError("Notes must be text up to 1024 UTF-8 bytes")
+        start, end = (person.get(field, "") for field in ("valid_from", "valid_until"))
+        for value in (start, end):
+            if not isinstance(value, str) or (value and date.fromisoformat(value).isoformat() != value):
+                raise ValueError("Use UTC calendar dates in YYYY-MM-DD format")
+        if start and end and start > end:
+            raise ValueError("The end date cannot precede the start date")
         if name in names:
             raise ValueError("Gallery contains duplicate names")
         names.add(name)
@@ -102,7 +118,7 @@ def validate_gallery(data: Any) -> dict[str, Any]:
             raise ValueError("Each person needs between 1 and 20 templates")
         total_templates += len(templates)
         if total_templates > MAX_TOTAL_TEMPLATES:
-            raise ValueError("Gallery cannot contain more than 500 templates")
+            raise ValueError("Gallery cannot contain more than 2000 templates")
         for vector in templates:
             if not isinstance(vector, list) or len(vector) != dimension:
                 raise ValueError("An embedding has the wrong dimension")
