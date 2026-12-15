@@ -12,9 +12,9 @@ The unsigned aarch64 package for signing contains the same application and vendo
 | Host suites | 115 Python and 66 Node.js tests passed. C++ suites exercised pipeline geometry, settings, quality, gallery, identity, runtime, capture, events, HTTP policy, tensor decoding and supervised workers. Larod tests used fakes. |
 | Gallery | 1,000 synthetic profiles and 2,000 templates exercised the upper count limits. Actual capacity also depends on the image budget and free device space. |
 | Web UI | Chromium with simulated camera responses exercised Hebrew and English layouts, mobile widths, privacy, benchmark, history search, restore preview, enrollment, routing and ROI edits. A synthetic 3840 × 2160 H.264 stream decoded and produced a 3840 × 2160 snapshot. |
-| Transport | Local HTTP and TLS webhook tests passed. All 362 FastCGI request policy checks passed. The standalone FastCGI socket test compiled but the local host denied Unix socket binding. Run the transport test on the Linux CI runner. |
+| Transport | Local HTTP and TLS webhook tests passed. All 362 FastCGI request policy checks passed. Linux CI exposed a keep-alive failure when end-of-input arrived separately. The corrected reader consumes the terminator on persistent connections. A regression test splits the records across four successive requests. See [PR checks](https://github.com/Itamar-Shalev/axis-face-recognition-acap/pull/5/checks) for the Linux socket results. |
 
-The unsigned package has 46,879,505 bytes. Its SHA-256 digest is `decd823c1469359c8a51df18ccb34d82b7f0e2b1f66cedcd93614031051a2ed1`. A new digest is required after signing. This build reused the pinned runtime libraries. The standard Docker build instead compiles OpenCV from source and may produce different bytes.
+The unsigned package has 46,878,992 bytes. Its SHA-256 digest is `3b1d7b82d866d1533d29d03f1b3fb6e4d846046b46de8460dd427f18ee3cd855`. A new digest is required after signing. This build reused the pinned runtime libraries. The standard Docker build instead compiles OpenCV from source and may produce different bytes.
 
 ## Pending on hardware
 
