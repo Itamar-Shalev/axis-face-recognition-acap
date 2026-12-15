@@ -5,8 +5,33 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace face_lab {
+
+// Rules are an allowlist. Overlapping matches yield one delivery per channel.
+// Time windows and weekday bits use UTC (bit 0 = Sunday). Equal endpoints mean
+// the full day. An overnight window belongs to the day on which it starts.
+struct EventRule {
+    bool enabled = true;
+    std::string type = "identity";  // recognized or unknown
+    std::string channel = "all";
+    std::string person_id, group_id, zone_id;
+    int min_quality = 0;
+    double min_similarity = 0;
+    int min_faces = 0;
+    int weekdays = 127;
+    int start_minute = 0, end_minute = 0;
+    int cooldown_seconds = 0;
+
+    auto fields() const {
+        return std::tie(enabled, type, channel, person_id, group_id, zone_id,
+                        min_quality, min_similarity, min_faces, weekdays,
+                        start_minute, end_minute, cooldown_seconds);
+    }
+    bool operator==(const EventRule& other) const { return fields() == other.fields(); }
+};
 
 struct EventConfig {
     bool axis_events = true;
@@ -17,13 +42,18 @@ struct EventConfig {
     std::size_t max_queue = 100;
     // Packaged public trust bundle. HTTPS always verifies both chain and host.
     std::string https_ca_bundle = "certs/ca-certificates.crt";
+    int webhook_retries = 0;
+    // Additional HTTPS destinations never receive the main endpoint's token.
+    std::vector<std::string> webhook_mirrors;
+    bool redact_identity = false;
+    std::vector<EventRule> rules;
 };
 
 // A decision made by the recognition pipeline, after its quality, temporal and
 // cooldown gates. Scores are raw model scores, never calibrated probabilities.
 struct RecognitionEvent {
     std::string id;
-    std::string type;  // "recognized", "unknown", or "test"
+    std::string type;  // recognized, unknown, count, fault, recovered, test
     std::string channel = "all";  // "all", "axis", or "webhook"
     std::string timestamp;  // UTC ISO 8601, supplied by the caller.
     std::string person_id;
@@ -32,12 +62,16 @@ struct RecognitionEvent {
     double detection_score = 0.0;
     double similarity = 0.0;
     bool known = false;
+    std::vector<std::string> group_ids;
+    int quality = 0;
+    int face_count = 0;
+    std::string zone_id;
 };
 
 struct EventDelivery {
     std::string event_id;
     std::string channel;  // "axis" or "webhook". MQTT is camera-managed.
-    std::string status;   // "sent", "failed", or "dropped"; never merely queued.
+    std::string status;   // sent, failed, dropped or filtered
     std::string timestamp;
     std::string error;    // Sanitized; no endpoint, token, name, or server body.
     long http_status = 0;
@@ -50,6 +84,8 @@ struct EventChannelSnapshot {
     std::uint64_t sent = 0;
     std::uint64_t failed = 0;
     std::uint64_t dropped = 0;
+    std::uint64_t filtered = 0;
+    std::uint64_t retries = 0;
     std::size_t pending = 0;
     bool in_flight = false;
     std::string last_event_id;

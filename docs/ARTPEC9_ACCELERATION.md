@@ -1,4 +1,10 @@
-# ARTPEC-9 DLPU detection — 0.3.0 development
+# ARTPEC-9 detection in 0.4.0
+
+For the 0.4.0 camera pipeline, see [CAMERA_PIPELINE.md](CAMERA_PIPELINE.md).
+To reuse the exact signed 0.3.0 detector, see [DISTRIBUTION.md](DISTRIBUTION.md).
+The following preparation and conversion procedure remains available for new candidates.
+
+## Detector introduced in 0.3.0
 
 Version 0.3.0 implements a Larod detector backend for **YuNet on the ARTPEC-9
 DLPU**, followed by the existing **SFace CPU recognizer**. The gallery, enrolled

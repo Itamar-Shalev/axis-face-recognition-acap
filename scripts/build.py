@@ -13,7 +13,9 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
+import io
 import uuid
 
 if __package__:
@@ -101,10 +103,44 @@ def validate_dlpu_candidate(directory: Path) -> tuple[bytes, dict]:
     return model, expected_contract
 
 
+# Allow reuse of the exact, previously shipped detector without exporting the
+# private conversion report or any representative images. This is a content
+# pin for one archive, not a general-purpose signature verifier.
+BASE_EAP_SHA256 = "40cc4216ccfbc809c4e3457482181d8d46529023c4d82419ad1f522dbe534b41"
+BASE_MODEL_SHA256 = "32785a1ee488de7adf418a9cfa864b0e1c5a005a579b6f39900c9e8750aabfa5"
+BASE_CONTRACT_SHA256 = "e712679580b16a2458f562902134b31778a0f388b31637566150b3b679240e1e"
+
+
+def prior_detector(path: Path) -> tuple[bytes, dict]:
+    data = _candidate_file(path, 96 * 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != BASE_EAP_SHA256:
+        raise ValueError("Expected the exact signed 0.3.0 EAP (SHA-256 mismatch)")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        def read_one(name, maximum, digest):
+            entry = archive.getmember(name)
+            if not entry.isfile() or not 0 < entry.size <= maximum:
+                raise ValueError(f"Invalid member {name}")
+            with archive.extractfile(entry) as source:
+                content = source.read(maximum + 1)
+            if len(content) != entry.size or hashlib.sha256(content).hexdigest() != digest:
+                raise ValueError(f"Incorrect digest for {name}")
+            return content
+        model = read_one("model/yunet_int8.tflite", MAX_DLPU_MODEL_BYTES, BASE_MODEL_SHA256)
+        contract = _candidate_json(read_one("model/yunet_runtime.json", MAX_DLPU_CONTRACT_BYTES,
+                                             BASE_CONTRACT_SHA256))
+    if contract.get("model_sha256") != BASE_MODEL_SHA256 or contract.get("backend") != "a9-dlpu-tflite":
+        raise ValueError("Incorrect contract for the shipped YuNet model")
+    return model, contract
+
+
 def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vendor_name: str | None = None,
-                    dlpu_candidate_dir: Path | None = None) -> None:
+                    dlpu_candidate_dir: Path | None = None, prior_eap: Path | None = None) -> None:
     """Only public application inputs enter the Docker context."""
     candidate = validate_dlpu_candidate(dlpu_candidate_dir) if dlpu_candidate_dir is not None else None
+    if prior_eap is not None:
+        if candidate is not None:
+            raise ValueError("Choose only one detector source")
+        candidate = prior_detector(prior_eap)
     app_destination = context / "app"
     app_destination.mkdir(parents=True)
     allowed_names = {"Makefile", "manifest.json", "LICENSE"}
@@ -117,6 +153,8 @@ def prepare_context(context: Path, vendor_id: str, models: dict[str, Path], vend
     # Explicit public asset lists, never recursive application-data copies.
     for relative in (
         "html/index.html", "html/app.js", "html/app.css",
+        "html/live.js", "html/live.css", "html/dashboard.js", "html/dashboard.css",
+        "html/gallery.js", "html/gallery.css", "html/rules.js", "html/rules.css",
         "third_party/json.hpp", "third_party/nlohmann-JSON-LICENSE.txt",
     ):
         source = PROJECT_ROOT / "app" / relative
@@ -162,7 +200,10 @@ def main() -> int:
              "can also be set in ACAP_VENDOR_ID",
     )
     parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "models")
-    parser.add_argument("--dlpu-candidate-dir", type=Path,
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument("--reuse-detector-from", type=Path, metavar="SIGNED_030_EAP",
+                          help="reuse the SHA-256 pinned YuNet model from the original signed 0.3.0 installer")
+    detector.add_argument("--dlpu-candidate-dir", type=Path,
                         help="optional local YuNet candidate directory: int8 TFLite, conversion report and runtime contract; "
                              "requires at least 100 real calibration images and successful host checks")
     parser.add_argument("--vendor", default=os.environ.get("ACAP_VENDOR_NAME") or None,
@@ -192,8 +233,8 @@ def main() -> int:
             temporary_path = Path(temporary)
             context = temporary_path / "context"
             context.mkdir()
-            prepare_context(context, args.vendor_id, models, args.vendor, args.dlpu_candidate_dir)
-            if args.dlpu_candidate_dir:
+            prepare_context(context, args.vendor_id, models, args.vendor, args.dlpu_candidate_dir, args.reuse_detector_from)
+            if args.dlpu_candidate_dir or args.reuse_detector_from:
                 print("Including a calibrated YuNet DLPU candidate. Camera compilation, accuracy and performance still require validation.")
             else:
                 print("No DLPU candidate included: this package does not enable accelerated inference by itself; the CPU detector remains available.")

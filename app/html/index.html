@@ -8,10 +8,21 @@
   <meta name="referrer" content="same-origin">
   <title>Face Recognition Lab</title>
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="dashboard.css">
+  <link rel="stylesheet" href="live.css">
+  <link rel="stylesheet" href="gallery.css">
+  <link rel="stylesheet" href="rules.css">
+  <script src="dashboard.js" defer></script>
+  <script src="live.js" defer></script>
+  <script src="gallery.js" defer></script>
+  <script src="rules.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="i-language" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.5" ry="9.5"/><path d="M3 9h18M3 15h18"/></symbol>
+    <symbol id="i-private" viewBox="0 0 24 24"><path d="m3 3 18 18M7.3 7.3A16 16 0 0 0 2 12c4.5 6 9 7.6 14 5.2M10 6q6.2-1.8 12 6a19 19 0 0 1-2.6 2.9M10 10a3 3 0 0 0 4 4"/></symbol>
     <symbol id="i-live" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/></symbol>
     <symbol id="i-captures" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
     <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 0 1 0 6M18 15a5 5 0 0 1 3 4v2"/></symbol>
@@ -33,12 +44,13 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     <aside class="sidebar" aria-label="Application navigation">
-      <a class="brand" href="#live"><span class="brand-mark"><svg><use href="#i-face"/></svg></span><span>Face Recognition<span class="brand-sub">LAB / EDGE ANALYTICS</span></span></a>
+      <a class="brand" href="#live"><span class="brand-mark"><svg><use href="#i-face"/></svg></span><span>Face Recognition<span class="brand-sub">LAB · 0.4.0</span></span></a>
       <nav class="nav" aria-label="Sections">
         <a class="nav-link active" href="#live" data-view="live" aria-current="page"><svg><use href="#i-live"/></svg><span>Live overview</span><span class="nav-live-dot" aria-hidden="true"></span></a>
         <a class="nav-link" href="#captures" data-view="captures"><svg><use href="#i-captures"/></svg><span>Face captures</span><span class="nav-count" id="nav-capture-count">—</span></a>
         <a class="nav-link" href="#people" data-view="people"><svg><use href="#i-people"/></svg><span>People</span><span class="nav-count" id="nav-people-count">—</span></a>
         <a class="nav-link" href="#events" data-view="events"><svg><use href="#i-events"/></svg><span>Events</span></a>
+        <a class="nav-link" href="#diagnostics" data-view="diagnostics"><svg><use href="#i-pulse"/></svg><span>Diagnostics</span></a>
         <a class="nav-link" href="#settings" data-view="settings"><svg><use href="#i-settings"/></svg><span>Settings</span></a>
       </nav>
       <div class="sidebar-bottom">
@@ -51,11 +63,22 @@
     <div class="workspace">
       <header class="topbar">
         <div><p class="eyebrow">ON-CAMERA FACE ANALYTICS</p><h1 id="page-title">Live overview</h1></div>
+        <div class="header-tools">
+          <button id="privacy-toggle" type="button" class="button secondary" aria-pressed="false" aria-label="Hide personal data" title="Hide personal data"><svg><use href="#i-private"/></svg><span>Privacy</span></button>
+          <button id="language-toggle" type="button" class="button secondary" lang="he" title="עברית"><svg><use href="#i-language"/></svg><span>עברית</span></button>
+        </div>
         <div class="header-status"><span class="connection-pill connecting" id="connection-status"><span></span>Connecting</span><span id="last-update" class="muted small">Awaiting first update</span></div>
       </header>
       <div class="connection-banner" id="connection-banner" role="status" hidden><svg><use href="#i-alert"/></svg><div><strong id="connection-error-title">Application unavailable</strong><p id="connection-error">Make sure Face Recognition Lab is running in the camera’s Apps page.</p></div><button class="button subtle" id="reconnect-button" type="button">Reconnect</button></div>
 
       <main id="main" tabindex="-1">
+        <div id="privacy-notice" role="status">
+          <svg><use href="#i-lock"/></svg>
+          <div><strong>Private display</strong>
+            <p>Video, names, history and settings are hidden in this tab. Camera processing, storage and event delivery continue.</p>
+          </div>
+          <a href="#diagnostics" class="text-link">Diagnostics <svg><use href="#i-arrow"/></svg></a>
+        </div>
         <section class="view" id="view-live" aria-label="Live overview">
           <div class="metrics-grid">
             <article class="metric"><span class="metric-label">Faces in frame</span><div><strong id="metric-faces">—</strong><span class="metric-unit">detected</span></div><span class="metric-foot" id="metric-frame-detail">Awaiting camera frames</span></article>
@@ -77,7 +100,7 @@
               <div class="panel-heading"><div class="heading-inline"><h2>Live camera</h2><span class="tiny-badge" id="stream-status">WAITING</span></div><label class="inline-toggle"><input id="pause-preview" type="checkbox"><span>Pause preview</span></label></div>
               <div class="preview-controls">
                 <label><span>View</span><select id="preview-mode"><option value="auto">Smooth camera video</option><option value="mjpeg">Compatibility video (MJPEG)</option><option value="analysis">Analyzed frames + boxes</option></select></label>
-                <label><span>Video quality</span><select id="preview-resolution"><option value="1280x720">720p</option><option value="1920x1080">1080p</option></select></label>
+                <label><span>Video quality</span><select id="preview-resolution"><option value="auto">Detecting resolutions…</option></select></label>
                 <button class="button subtle" id="preview-reconnect" type="button">Reconnect video</button>
               </div>
               <div class="video-stage" id="video-stage">
@@ -87,7 +110,7 @@
                 <div class="video-empty" id="video-empty"><svg><use href="#i-face"/></svg><strong id="video-empty-title">Connecting to camera</strong><span id="video-empty-description">Opening the camera’s live video stream.</span></div>
                 <div class="video-watermark">FACE RECOGNITION LAB</div>
               </div>
-              <div class="preview-detail" id="preview-detail" role="status">Camera video: requesting up to 25 FPS. Analysis runs separately.</div>
+              <div class="preview-detail" id="preview-detail" role="status">Waiting for video measurements.</div>
               <p class="preview-help" id="preview-help">Smooth video and recognition update independently. Select Analyzed frames + boxes to inspect the exact frame behind a recognition result.</p>
               <div class="video-footer"><div class="legend"><span><i class="legend-dot known"></i>Known</span><span><i class="legend-dot unknown"></i>Unknown</span><span><i class="legend-dot quality"></i>Quality check</span></div><span class="muted small" id="frame-timestamp">No analysis received</span></div>
               <div id="live-face-list" class="live-face-list" aria-label="Latest analyzed face results"></div>
@@ -118,6 +141,100 @@
           <p class="section-footnote">Delivery reports AXIS event-service acceptance and webhook HTTP responses. MQTT broker delivery is monitored in the camera’s MQTT settings. An identity event is a model decision under the current settings.</p>
         </section>
 
+        <section class="view" id="view-diagnostics" aria-label="Diagnostics" hidden>
+          <div class="section-intro">
+            <div>
+              <h2>Camera performance</h2>
+              <p>Measurements from the running application. Charts cover the last minute while this tab is open.</p>
+            </div>
+            <div id="diag-freshness" class="acceleration-badge" role="status">Waiting for status</div>
+          </div>
+          <div class="diag-grid">
+            <article class="panel diag-chart">
+              <h3>Analysis speed</h3>
+              <strong dir="ltr" id="diag-fps">—</strong>
+              <svg aria-hidden="true" viewBox="0 0 360 96" preserveAspectRatio="none"><path id="diag-fps-line"/></svg>
+              <div class="diag-caption"><span>Target FPS</span><b id="diag-target">—</b></div>
+            </article>
+            <article class="panel diag-chart">
+              <h3>Frame processing time</h3>
+              <strong dir="ltr" id="diag-time">—</strong>
+              <svg aria-hidden="true" viewBox="0 0 360 96" preserveAspectRatio="none"><path id="diag-time-line"/></svg>
+              <div class="diag-caption"><span>Latest DLPU job</span><b id="diag-job">—</b></div>
+            </article>
+            <article class="panel diag-chart">
+              <h3>Process CPU</h3>
+              <strong dir="ltr" id="diag-cpu">—</strong>
+              <svg aria-hidden="true" viewBox="0 0 360 96" preserveAspectRatio="none"><path id="diag-cpu-line"/></svg>
+              <div class="diag-caption"><span>Resident memory</span><b id="diag-memory">—</b></div>
+            </article>
+          </div>
+          <p class="diag-legend">Each chart scales independently from zero. CPU usage of 100% equals one core. Gaps indicate missing samples.</p>
+          <article class="panel diag-benchmark">
+            <div class="panel-heading">
+              <h2>Performance benchmark</h2>
+              <div class="toolbar-actions">
+                <select id="benchmark-seconds" aria-label="Test duration">
+                  <option value="30">30 s</option>
+                  <option value="60" selected>60 s</option>
+                  <option value="180">180 s</option>
+                </select>
+                <button id="benchmark-start" type="button" class="button primary" disabled>Start test</button>
+                <button id="benchmark-export" type="button" class="button secondary" disabled><svg><use href="#i-download"/></svg>Export JSON</button>
+              </div>
+            </div>
+            <div class="benchmark-body">
+              <p>Tests use the current scene and settings. Keep this tab visible. FPS is calculated from processed frame counts. Timings are sampled at each status update.</p>
+              <progress id="benchmark-progress" value="0" max="60" hidden></progress>
+              <div id="benchmark-status" role="status">Waiting for analysis</div>
+              <div id="benchmark-output" hidden>
+                <dl class="benchmark-summary">
+                  <div><dt>Analyzed frames</dt><dd id="benchmark-frames">—</dd></div>
+                  <div><dt>Average FPS</dt><dd id="benchmark-fps">—</dd></div>
+                  <div><dt>Median time</dt><dd id="benchmark-median">—</dd></div>
+                  <div><dt>95th percentile</dt><dd id="benchmark-p95">—</dd></div>
+                </dl>
+              </div>
+            </div>
+          </article>
+          <div class="diag-details">
+            <article class="panel">
+              <div class="panel-heading"><h2>Image source</h2></div>
+              <dl>
+                <div><dt>Requested resolution</dt><dd id="diag-request">—</dd></div>
+                <div><dt>Actual VDO source</dt><dd id="diag-source">—</dd></div>
+                <div><dt>Analysis preview</dt><dd id="diag-preview">—</dd></div>
+                <div><dt>Profile</dt><dd id="diag-profile">—</dd></div>
+                <div><dt>Extra tiles</dt><dd id="diag-tiles">—</dd></div>
+                <div><dt>Skipped frames</dt><dd id="diag-skipped">—</dd></div>
+              </dl>
+              <p id="diag-note" class="not-private" hidden></p>
+            </article>
+            <article class="panel">
+              <div class="panel-heading"><h2>Processing stages</h2></div>
+              <dl>
+                <div><dt>Detector</dt><dd id="diag-detector">—</dd></div>
+                <div><dt>Identity comparison</dt><dd id="diag-identity">—</dd></div>
+                <div><dt>Face detection</dt><dd id="diag-detection">—</dd></div>
+                <div><dt>Quality and comparison</dt><dd id="diag-comparison">—</dd></div>
+                <div><dt>Preview encoding</dt><dd id="diag-encoding">—</dd></div>
+                <div><dt>CPU threads</dt><dd id="diag-threads">—</dd></div>
+              </dl>
+            </article>
+            <article class="panel">
+              <div class="panel-heading"><h2>Application activity</h2></div>
+              <dl>
+                <div><dt>Uptime</dt><dd id="diag-uptime">—</dd></div>
+                <div><dt>Analyzed frames</dt><dd id="diag-frames">—</dd></div>
+                <div><dt>Failed quality checks</dt><dd id="diag-rejected">—</dd></div>
+                <div><dt>Duplicates suppressed</dt><dd id="diag-duplicates">—</dd></div>
+                <div><dt>Stored captures</dt><dd id="diag-stored">—</dd></div>
+                <div><dt>Storage used</dt><dd id="diag-storage">—</dd></div>
+              </dl>
+            </article>
+          </div>
+        </section>
+
         <section class="view" id="view-settings" aria-label="Application settings" hidden>
           <div class="section-intro"><div><h2>Configure this camera</h2><p>Changes are saved on the device. Review recognition and delivery behavior after adjusting settings.</p></div><span class="unsaved-pill" id="unsaved-indicator" hidden>Unsaved changes</span></div>
           <form id="settings-form" class="settings-form">
@@ -139,7 +256,7 @@
               <p class="fieldset-description">DLPU acceleration applies to face detection. Identity comparison uses SFace on the CPU, preserving compatibility with registered people. The processor status above reports what is actually running.</p>
             </fieldset>
             <fieldset class="panel settings-panel"><legend>Recognition</legend><p class="fieldset-description">Control which faces qualify and when an identity is accepted.</p><div id="recognition-fields" class="form-grid"></div></fieldset>
-            <fieldset class="panel settings-panel"><legend>Clear face captures</legend><p class="fieldset-description">Only clear, evaluated faces are saved. The camera selects the best frame from a sequence of qualifying observations and suppresses repeat captures. Live detections still show quality feedback. Earlier history stays available until you delete it or it expires.</p><div id="capture-quality-fields" class="form-grid"></div></fieldset>
+            <fieldset class="panel settings-panel"><legend>Capture quality</legend><p class="fieldset-description">Only clear, evaluated faces are saved. The camera selects the best frame from a sequence of qualifying observations and suppresses repeat captures. Live detections still show quality feedback. Earlier history stays available until you delete it or it expires.</p><div id="capture-quality-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Capture history</legend><p class="fieldset-description">Bound the history kept on the camera. Registered references are managed separately.</p><div id="retention-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Events &amp; integrations</legend><p class="fieldset-description">Publish recognition decisions to camera rules and your own systems.</p><div id="integration-fields" class="form-grid"></div><div class="integration-help" id="integration-help"></div></fieldset>
             <div class="settings-actions"><p id="settings-error" class="form-error" role="alert" hidden></p><button class="button secondary" id="discard-settings" type="button" disabled>Discard changes</button><button class="button primary" id="save-settings" type="submit" disabled><svg><use href="#i-check"/></svg>Save settings</button></div>

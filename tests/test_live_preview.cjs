@@ -215,3 +215,86 @@ test('late load, frame, and error callbacks cannot revive a released video conne
   assert.equal(h.updates.at(-1)[0], 'live');
   h.preview.stop();
 });
+
+const liveSource = fs.readFileSync(path.join(__dirname, '../app/html/live.js'), 'utf8');
+const liveBegin = liveSource.indexOf('// BEGIN LIVE HELPERS');
+const liveEnd = liveSource.indexOf('// END LIVE HELPERS');
+assert.ok(liveBegin >= 0 && liveEnd > liveBegin);
+const helpers = vm.createContext({});
+vm.runInContext(liveSource.slice(liveBegin, liveEnd) + '\nglobalThis.exports = {readResolutions, planVideo, drawnZone};', helpers);
+const {readResolutions, planVideo, drawnZone} = helpers.exports;
+
+test('VAPIX channel and codec-specific lists override generic sizes, deduplicate, sort, and reject unexpected values', () => {
+  const caps = readResolutions([
+    'root.Properties.Image.Resolutions=4096x2160,1280x720',
+    'root.Properties.Image.I0.Resolution=1280x720,2592x1944',
+    'Properties.Image.I1.H264.Resolution=2560x1440',
+    'Properties.Image.I0.H264.Resolution=1280x720, 3840x2160,1920X1080,1280x720,9999x9999,0x1080,240x100&camera=2',
+    'root.Properties.Image.I0.JPEG.Resolution=1280x720,1920x1080'
+  ].join('\r\n'));
+  assert.deepEqual([...caps.h264], ['3840x2160', '1920x1080', '1280x720']);
+  assert.deepEqual([...caps.jpeg], ['1920x1080', '1280x720']);
+  assert.equal(planVideo('auto', 'auto', caps).resolution, '3840x2160');
+  assert.equal(planVideo('mjpeg', 'auto', caps).resolution, '1920x1080');
+});
+
+test('1080p cameras are never offered a verified 4K target from a different channel', () => {
+  const caps = readResolutions('root.Properties.Image.I1.Resolution=3840x2160\nProperties.Image.Resolutions=1280x720,1920x1080');
+  assert.deepEqual([...caps.h264], ['1920x1080', '1280x720']);
+  assert.deepEqual([...caps.jpeg], [...caps.h264]);
+  assert.equal(planVideo('auto', 'auto', caps).resolution, '1920x1080');
+  assert.equal(readResolutions('<html>Login</html>').h264.length, 0);
+});
+
+test('4K targets are sent to native media.cgi, decoded size is reported independently, and Max FPS maps to zero', () => {
+  const h = harness();
+  h.preview.start('auto', '3840x2160', '0');
+  const url = new URL(h.video.src);
+  assert.equal(url.searchParams.get('resolution'), '3840x2160');
+  assert.equal(url.searchParams.get('fps'), '0');
+  assert.doesNotMatch(h.updates.at(-1)[1], /received/);
+  h.video.videoHeight = 720;
+  h.frame();
+  assert.match(h.updates.at(-1)[1], /requested 3840 × 2160/);
+  assert.match(h.updates.at(-1)[1], /received 1280 × 720/);
+  assert.doesNotMatch(h.updates.at(-1)[1], /4K UHD/);
+  h.preview.stop();
+});
+
+test('only automatic quality can step down when a 4K H264 stream has no matching JPEG mode', () => {
+  const caps = readResolutions('Properties.Image.I0.H264.Resolution=3840x2160,1920x1080,1280x720\nProperties.Image.I0.JPEG.Resolution=1920x1080,1280x720');
+  const h = harness();
+  const exact = planVideo('auto', '3840x2160', caps);
+  h.preview.start('auto', exact.resolution, '30', exact.alternatives);
+  h.video.onerror();
+  assert.equal(h.updates.at(-1)[0], 'offline');
+  assert.equal(h.requests.length, 0);
+  const auto = planVideo('auto', 'auto', caps);
+  h.preview.start('auto', auto.resolution, '30', auto.alternatives);
+  h.video.onerror();
+  assert.equal(new URL(h.video.src).searchParams.get('resolution'), '1920x1080');
+  assert.match(h.updates.at(-1)[1], /fallback 1920 × 1080/);
+  h.video.onerror();
+  assert.equal(new URL(h.requests[0][0]).searchParams.get('resolution'), '1920x1080');
+  assert.equal(new URL(h.requests[0][0]).searchParams.get('fps'), '30');
+  h.preview.stop();
+});
+
+test('4K MJPEG permits split high-resolution images with a separate 8 MiB bound', () => {
+  const {MjpegParser} = harness();
+  const output = [];
+  const parser = new MjpegParser('multipart/x-mixed-replace; boundary=cam', (frame) => output.push(frame), true);
+  const large = Buffer.alloc(3 * 1024 * 1024);
+  large.set([255, 216]); large.set([255, 217], large.length - 2);
+  const input = multipart([large]);
+  for (let i = 0; i < input.length; i += 512) parser.push(input.subarray(i, i + 512));
+  assert.equal(output.length, 1);
+  assert.deepEqual(Buffer.from(output[0]), large);
+  const invalid = new MjpegParser('multipart/x-mixed-replace; boundary=cam', () => {}, true);
+  assert.throws(() => invalid.push(Buffer.from('--cam\r\nContent-Type: image/jpeg\r\nContent-Length: 8388609\r\n\r\n')), /headers/);
+});
+
+test('drawing in reverse or outside the image yields normalized, bounded regions', () => {
+  assert.deepEqual({...drawnZone({x: 0.92, y: 0.8}, {x: 0.2, y: 0.1})}, {x: 0.2, y: 0.1, w: 0.72, h: 0.7});
+  assert.deepEqual({...drawnZone({x: 0.5, y: 0.5}, {x: 1.2, y: -0.2})}, {x: 0.5, y: 0, w: 0.5, h: 0.5});
+});

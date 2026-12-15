@@ -37,7 +37,7 @@ jobs:
       - name: Install native host test dependencies
         run: sudo apt-get update && sudo apt-get install -y libfcgi-dev libcurl4-openssl-dev libopencv-dev libglib2.0-dev
       - name: Check browser JavaScript syntax
-        run: node --check app/html/app.js
+        run: for script in app/html/*.js; do node --check "$script" || exit 1; done
       - name: Check write sessions and native preview lifecycle
         run: node --test tests/test_*.cjs
       - name: Install enrollment dependencies for interoperability checks
@@ -52,6 +52,8 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_capture_policy.cpp -o /tmp/test_capture_policy
           g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/lab_runtime.cpp tests/event_dispatch_stub.cpp tests/test_capture_runtime.cpp -o /tmp/test_capture_runtime
           g++ -std=c++17 -O1 -Wall -Wextra -Werror -Iapp $(pkg-config --cflags opencv4 glib-2.0) app/face_quality.cpp app/photo_enrollment.cpp app/recognition.cpp tests/test_face_quality.cpp $(pkg-config --libs opencv4 glib-2.0) -o /tmp/test_face_quality
+          g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_edge_pipeline.cpp -o /tmp/test_edge_pipeline
+          g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_v4_settings.cpp -o /tmp/test_v4_settings
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_detection_utils.cpp -o /tmp/test_detection_utils
           g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_identity_decision.cpp -o /tmp/test_identity_decision
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iapp tests/test_performance_utils.cpp -o /tmp/test_performance_utils
@@ -70,6 +72,8 @@ jobs:
           /tmp/test_capture_runtime
           /tmp/test_face_quality
           /tmp/test_detection_utils
+          /tmp/test_edge_pipeline
+          /tmp/test_v4_settings
           /tmp/test_identity_decision
           /tmp/test_performance_utils
           /tmp/test_yunet_tensor_decoder

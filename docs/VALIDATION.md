@@ -1,3 +1,27 @@
+# Validation record for 0.4.0 · 16 December 2026
+
+## Release candidate
+
+The unsigned aarch64 package for signing contains the same application and vendor identity as the signed 0.3.0 baseline. All 49 archive entries were inventoried against the baseline and current web asset list. No enrolled images, gallery, camera configuration or signing keys were included.
+
+| Check | Evidence |
+| --- | --- |
+| Cross-build | Native SDK 13.0.0 sysroot, aarch64 GCC 14, matching OpenCV 4.14.0 headers and the shared libraries from the verified 0.3.0 EAP. AXIS `acap-build` validated schema 2.3.0 and packaged the compiled executable. |
+| Models | Pinned ONNX models and SHA-256 verified calibrated YuNet model with the existing 150-image contract. No calibration images shipped. |
+| ARM64 emulation | Executable help, CPU YuNet on a blank frame, 128-element SFace output from synthetic landmarks and 23 native quality and JPEG checks passed under QEMU. |
+| Host suites | 115 Python and 66 Node.js tests passed. C++ suites exercised pipeline geometry, settings, quality, gallery, identity, runtime, capture, events, HTTP policy, tensor decoding and supervised workers. Larod tests used fakes. |
+| Gallery | 1,000 synthetic profiles and 2,000 templates exercised the upper count limits. Actual capacity also depends on the image budget and free device space. |
+| Web UI | Chromium with simulated camera responses exercised Hebrew and English layouts, mobile widths, privacy, benchmark, history search, restore preview, enrollment, routing and ROI edits. A synthetic 3840 × 2160 H.264 stream decoded and produced a 3840 × 2160 snapshot. |
+| Transport | Local HTTP and TLS webhook tests passed. All 362 FastCGI request policy checks passed. Linux CI exposed a keep-alive failure when end-of-input arrived separately. The corrected reader consumes the terminator on persistent connections. A regression test splits the records across four successive requests. See [PR checks](https://github.com/Itamar-Shalev/axis-face-recognition-acap/pull/5/checks) for the Linux socket results. |
+
+The unsigned package has 46,878,992 bytes. Its SHA-256 digest is `3b1d7b82d866d1533d29d03f1b3fb6e4d846046b46de8460dd427f18ee3cd855`. A new digest is required after signing. This build reused the pinned runtime libraries. The standard Docker build instead compiles OpenCV from source and may produce different bytes.
+
+## Pending on hardware
+
+Use the [0.4.0 acceptance checklist](RELEASE_0.4.0.md). No physical camera, target MQTT broker, deployed Node-RED receiver or AXIS signing service participated in these measurements. Establish UHD availability, DLPU compilation and actual throughput, accuracy and sustained uptime separately per camera and scene.
+
+---
+
 # Version 0.3.0 — DLPU development — 2026-12-10
 
 ## Confirmed baseline and current boundary

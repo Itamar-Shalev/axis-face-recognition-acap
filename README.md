@@ -6,32 +6,23 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GU
 
 [מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
 
-## Version 0.3.0 — DLPU development
+## Version 0.4.0 · 4K camera analytics
 
-The signed [0.2.4 release](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.2.4)
-is the user-confirmed working CPU baseline on Q1728, P3288-LVE and Q6355-LE
-cameras with AXIS OS 13.0.114. Version 0.3.0 adds a real Larod path for YuNet face
-detection on the ARTPEC-9 DLPU; SFace identity extraction stays on the CPU.
-**The default build contains no calibrated DLPU candidate and uses CPU fallback.**
-A representative-image candidate and camera validation are needed before an
-accelerated package can claim a measured improvement. See the
-[DLPU development guide](docs/ARTPEC9_ACCELERATION.md).
+**Release candidate for on-camera testing.** Version 0.4.0 keeps the existing application name and SFace gallery. Back up the gallery and upgrade in place. The new EAP needs a fresh AXIS signature for ordinary installation.
 
-Open **Apps → Face Recognition Lab → Open** in the camera. Detect faces, inspect
-model scores and image quality, select captures to register people, manage the
-gallery, and configure recognition and retention without a separate computer-side
-enrollment workflow.
+Select **Max** in the live player and **Auto** under **Settings → Face image source**. Check the decoded video size and the actual VDO size separately. When both show 3840 × 2160, the browser receives UHD video and the application crops faces directly from the UHD camera frame. The detector receives a smaller image. See [how to verify the camera pipeline](docs/CAMERA_PIPELINE.md).
 
-| Area | Implemented behavior |
+| Area | Changes in 0.4.0 |
 | --- | --- |
-| Live view | Independent native H.264 camera stream, bounded MJPEG fallback, and a separate analyzed-frame mode with exact frame-sequence boxes and scores |
-| Captures | Save only clear, qualified faces; select the best of consecutive observations and suppress repeated identities/crops across short tracking gaps |
-| People | Direct photo upload inside profiles, reference management, primary portrait selection, names, multiple named groups, export and restore |
-| Settings | Auto/CPU/DLPU-required detector selection, actual processor status, CPU thread budget, analysis rate, detector size and identity work cap; quality, capture/event intervals and storage limits |
-| Events | Native AXIS Rules events, a richer MQTT-compatible event, and asynchronous HTTP/HTTPS webhooks |
-| Retention | FIFO history, maximum 90 days, with count and byte limits; enrolled reference images do not expire automatically |
-| Integration feedback | Actual AXIS event-service acceptance and webhook results; MQTT connection/publication checked through the camera APIs |
-| Authentication | Camera administrator account, camera Apache/FastCGI, same-origin request protection; no separate public server port |
+| Video | Per-codec resolution discovery, FPS selection, fullscreen, zoom, pause, snapshots and source diagnostics |
+| Detection | Adaptive FPS profiles, optional rotating tiles, up to 16 inclusion or exclusion zones, scene movement pause and overlay control |
+| Recognition | Quality scores from 0 to 100, exposure and contrast checks, explicit ambiguity handling and additional confirmation near decision thresholds |
+| People | Multi-photo enrollment, duplicate warnings, group colors, notes, activation dates and encrypted browser backups with a restore preview |
+| History | Search all retained captures, filter by person, group, date, zone and score, review matches and export CSV or selected JPEGs |
+| Diagnostics | Hebrew and English controls, RTL layout, session privacy mask, measured timings, CPU and memory charts, timed JSON reports |
+| Integrations | AXIS events, camera MQTT publication, scheduled rules, identity redaction, retries and an [importable Node-RED flow](docs/face-lab.json) |
+
+Read the [release notes](docs/RELEASE_0.4.0.md) and [test record](docs/VALIDATION.md) before deployment. No real-world improvement in throughput or false matches is claimed until the target camera and scene have been measured.
 
 ### Target and current limits
 
@@ -40,18 +31,18 @@ enrollment workflow.
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, development version `0.3.0` |
+| Package | `face_recognition`, version `0.4.0` |
 | Models | Pinned YuNet/SFace ONNX CPU models; optional checksum-bound YuNet int8 TFLite detector and tensor contract |
 | Execution | Auto uses `a9-dlpu-tflite` when a valid candidate completes real inference; otherwise explicit CPU fallback. SFace remains CPU; up to 4 OpenCV threads |
-| Source / detector | Request 1280 × 720 RGB; CPU detector edge 320/480/640; optional DLPU input fixed at 640 × 384 with padding; landmarks map back for full-source alignment |
+| Source / detector | VDO NV12 or RGB24 up to 3840 × 2160. CPU detector edge 320/480/640. DLPU detector input fixed at 640 × 384 with padding |
 | Work limit | Up to 32 displayed faces; identity extractions configurable from 1 to 20 per frame, default 5, largest usable faces first |
-| Analysis rate | Request 15 FPS by default, configurable 1–15; actual measured throughput depends on face count, camera load and settings |
-| Preview rate | Native stream requests 25 FPS independently of analysis; camera capture mode, network and browser determine the achieved rate |
+| Analysis rate | Default ceiling 15 FPS, configurable 1–30. The actual measured throughput depends on face count, camera load and settings |
+| Preview rate | Native stream defaults to 25 FPS with independent selection. The camera capture mode, network and browser determine the achieved rate |
 
 This is an independent project under active development. The user's 0.2.4
 multi-camera report establishes installation and basic operation, not a controlled
 accuracy, uptime or performance benchmark. No ARTPEC-9 DLPU compilation result,
-DLPU speedup or 0.3.0 hardware acceptance is claimed from host tests. See the
+DLPU speedup or 0.4.0 hardware acceptance is claimed from host tests. See the
 dated [validation record](docs/VALIDATION.md).
 
 ## Install and open
@@ -95,6 +86,7 @@ or a calibrated probability that a person is who the application says they are.
 | Recognized / green | Current usable face passed the identity threshold and other-person margin for the configured consecutive observations |
 | Unknown / orange | Usable face received no accepted registered match; this does not establish that it is a globally new person |
 | Pending / blue | Waiting for enough consecutive current observations |
+| Ambiguous / blue | The two leading people are too close. Identity events and automatic capture are suppressed |
 | Low quality / blue | Too small, blurred, clipped, invalid landmarks, or not evaluated within the per-frame processing limit |
 
 The app never keeps a previous name on a currently failing comparison merely to
@@ -137,7 +129,7 @@ factory reset. Backups contain biometric data and must not be committed to GitHu
   publications. Broker delivery is not inferred from AXIS event-service acceptance.
 - **Webhook:** JSON POST with an optional bearer token, a bounded queue, TLS chain
   and hostname verification, timeouts and explicit sent/failed/dropped results.
-  No automatic retry is used; the receiver can deduplicate by event ID.
+  Retries are off by default. Enable up to three retries for transient failures and deduplicate by event ID at the receiver.
 
 Event payloads contain identity labels and scores, not images or embeddings.
 Full topics, schema and examples: [Events and MQTT](docs/EVENTS.md).
@@ -148,7 +140,7 @@ Docker Desktop with Linux containers, Python 3.10+ and an internet connection ar
 needed on the build computer. The SDK image cross-compiles the target binary.
 
 ```powershell
-git clone https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
+git clone --branch feat/v0.4.0-edge-analytics https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
 cd axis-face-recognition-acap
 py scripts/build.py --vendor-id YOUR_VENDOR_ID
 ```
@@ -170,6 +162,12 @@ package job succeeds. Automatic push/PR builds use a synthetic vendor ID and
 discard their packages. Manual builds create the installable development EAP;
 signing remains a separate official service operation.
 
+To reuse the exact calibrated YuNet detector from the signed 0.3.0 package, add
+`--reuse-detector-from PATH_TO_SIGNED_030_EAP` locally. The builder checks the
+archive and both model files against pinned hashes. The previous signature,
+application binary and private conversion inputs stay outside the Docker build.
+See [distribution](docs/DISTRIBUTION.md) for the complete command.
+
 The standard workflow deliberately builds without private calibration inputs or
 a DLPU candidate. For an accelerated device-validation build, prepare the model
 locally and pass `--dlpu-candidate-dir private/dlpu-candidate/yunet`. The helper
@@ -186,7 +184,8 @@ do not add calibration photographs or identity backups to GitHub.
 | `app/lab_runtime.cpp` | Private storage, gallery migration, track confirmations, FIFO, backups and API semantics |
 | `app/http_api.cpp` | Authenticated FastCGI adapter, request limits, origin and method validation |
 | `app/event_dispatch.cpp` | Native event declarations and independent bounded webhook delivery |
-| `app/html/` | Offline browser GUI; no external scripts, fonts or CDN |
+| `app/html/` | Local browser UI with no external scripts, fonts or CDN |
+| `docs/face-lab.json` | Node-RED example receiver for HTTPS and camera MQTT |
 | `app/recognition.cpp` | Pinned SFace verification and normalized embedding extraction |
 | `app/dlpu_detector.cpp`, `app/dlpu_process.cpp`, `app/dlpu_worker.cpp` | Candidate validation, supervised accelerator process and CPU fallback |
 | `app/larod_model.cpp`, `app/yunet_tensor_decoder.hpp` | Reusable Larod tensors, BGR quantization and YuNet head decoding |

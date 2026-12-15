@@ -15,10 +15,20 @@
     lastReceived: 0, renderKeys: {}, confirmAction: null,
     mqtt: {working: false, connection: null, clientState: null, clientCheckedAt: null, config: null, configCheckedAt: null, clientVersion: null, eventVersion: null, error: ''},
   };
-  const titles = {live: 'Live overview', captures: 'Face captures', people: 'Registered people', events: 'Recognition events', settings: 'Settings'};
+  const titles = {live: 'Live overview', captures: 'Face captures', people: 'Registered people', events: 'Recognition events', settings: 'Settings', diagnostics: 'Diagnostics'};
   const fieldDefinitions = [
+    ['performance-fields', 'capture_resolution', 'Face image source', 'select', null, null, null, 'Auto attempts the highest available camera source up to 4K. Check the actual source in Diagnostics. The live video uses a separate stream.'],
+    ['performance-fields', 'performance_profile', 'Performance profile', 'select', null, null, null, 'Adaptive profiles use measured processing time to limit load. Custom keeps your requested rate.'],
+    ['performance-fields', 'tiling', 'Scan image tiles', 'checkbox', null, null, null, 'Scan a rotating region for smaller faces in addition to the full image. This adds detector work.'],
+    ['performance-fields', 'pause_on_motion', 'Pause on camera movement', 'checkbox', null, null, null, 'Suppress recognition while large scene changes suggest camera movement.'],
+    ['capture-quality-fields', 'crop_max_edge', 'Saved crop size (px)', 'number', 160, 1280, 1, 'Maximum edge length. Source detail and JPEG size limits can reduce the output.'],
+    ['capture-quality-fields', 'crop_jpeg_quality', 'Face JPEG quality', 'number', 55, 95, 1, 'Higher quality uses more storage. Large photos may need extra compression.'],
+    ['recognition-fields', 'lighting_mode', 'Lighting', 'select', null, null, null, 'Select automatic, daylight or infrared quality checks.'],
+    ['recognition-fields', 'min_quality_score', 'Minimum quality score', 'number', 0, 100, 1, 'An additional quality gate from 0 to 100. Zero disables this gate.'],
+    ['retention-fields', 'save_captures', 'Save face captures', 'checkbox', null, null, null, 'Turning this off leaves existing photos in place.'],
+    ['retention-fields', 'save_events', 'Keep event history', 'checkbox', null, null, null, 'Controls local history only. Configured integrations can still receive events.'],
     ['performance-fields', 'detector_backend', 'Face detection processor', 'select', null, null, null, 'Auto tries the ARTPEC-9 DLPU and keeps CPU detection available. DLPU required pauses analysis if the accelerator cannot run. Recognition continues to use the existing SFace model on the CPU.'],
-    ['performance-fields', 'analysis_fps', 'Requested analysis FPS', 'number', 1, 15, 1, 'Maximum analysis frames per second. The Analysis speed tile reports measured throughput; smooth video has its own 25 FPS target.'],
+    ['performance-fields', 'analysis_fps', 'Requested analysis FPS', 'number', 1, 30, 1, 'Maximum analysis frames per second. Measured throughput depends on the camera and scene.'],
     ['performance-fields', 'cpu_threads', 'CPU threads', 'number', 1, 4, 1, 'Threads available to the face models. The camera limits this to its available CPUs. Other apps share these resources.'],
     ['performance-fields', 'detector_width', 'CPU detector input size', 'select', null, null, null, 'Longest side in pixels for CPU detection. A smaller input can miss smaller or more distant faces. The DLPU detector uses its fixed 640 × 384 input with padding.'],
     ['performance-fields', 'max_identity_faces', 'Faces compared per analysis frame', 'number', 1, 20, 1, 'Maximum faces sent to identity comparison in one analyzed frame. More faces add processing time.'],
@@ -46,6 +56,24 @@
   ];
 
   // BEGIN ACCELERATION STATUS
+  const localText = (en, he) => typeof globalThis.labText === 'function' ? globalThis.labText(en, he) : en;
+  const advancedHelp = {
+    capture_resolution: ['מקור תמונות הפנים', 'בחירה אוטומטית תנסה לקבל את מקור התמונה הגבוה ביותר עד 4K. הרזולוציה בפועל מוצגת במסך האבחון. הווידאו החי נפרד.'],
+    performance_profile: ['פרופיל ביצועים', 'הפרופילים מתאימים את קצב העיבוד לזמן שנמדד. במצב ידני נשמר קצב הבקשה שהוגדר.'],
+    tiling: ['סריקה לפי אזורים', 'סריקה נוספת של חלק מהתמונה בכל פעם לאיתור פנים קטנות. היא מגדילה את עומס העיבוד.'],
+    pause_on_motion: ['השהיה בתנועת מצלמה', 'השהיית זיהוי בשינוי גדול בתמונה שעשוי להצביע על תנועת המצלמה.'],
+    crop_max_edge: ['גודל חיתוך מרבי בפיקסלים', 'אורך הצלע המרבי. רמת הפירוט ומגבלת הקובץ עשויות להקטין את התמונה.'],
+    crop_jpeg_quality: ['איכות JPEG של הפנים', 'איכות גבוהה צורכת יותר נפח. תמונה גדולה עשויה לעבור דחיסה נוספת.'],
+    lighting_mode: ['תאורה', 'בדיקות איכות במצב אוטומטי, אור יום או אינפרה אדום.'],
+    min_quality_score: ['ציון איכות מזערי', 'סינון נוסף לפי איכות בין 0 ל־100. הערך 0 משבית את הסינון הנוסף.'],
+    save_captures: ['שמירת תמונות פנים', 'כיבוי השמירה משאיר תמונות קיימות במקומן.'],
+    save_events: ['שמירת היסטוריית אירועים', 'שולט בהיסטוריה המקומית בלבד. יעדים חיצוניים שהוגדרו עדיין יכולים לקבל אירועים.'],
+  };
+  const advancedChoices = {
+    capture_resolution: [['auto', localText('Auto · highest up to 4K', 'אוטומטי עד 4K')], ['3840x2160', '4K UHD · 3840 × 2160'], ['2560x1440', 'QHD · 2560 × 1440'], ['1920x1080', 'Full HD · 1920 × 1080'], ['1280x720', 'HD · 1280 × 720']],
+    performance_profile: [['eco', localText('Eco', 'חיסכון')], ['balanced', localText('Balanced', 'מאוזן')], ['performance', localText('Max performance', 'ביצועים מרביים')], ['quality', localText('Max quality', 'איכות מרבית')], ['custom', localText('Custom', 'ידני')]],
+    lighting_mode: [['auto', localText('Automatic', 'אוטומטי')], ['day', localText('Daylight', 'אור יום')], ['ir', localText('Infrared', 'אינפרה אדום')]],
+  };
   // Requested configuration never establishes that a hardware backend is active.
   // Only the exact backend reported after a successful device job may do that.
   const detectorChoices = [['auto', 'Auto · DLPU with CPU fallback'], ['cpu', 'CPU'], ['dlpu', 'DLPU required']];
@@ -111,6 +139,7 @@
   }
 
   function readSettingValue(key, type, input) {
+    if (Object.hasOwn(advancedChoices, key)) return input.value;
     if (key === 'detector_backend') {
       if (!detectorChoices.some(([value]) => value === input.value)) throw new Error('Choose a supported face detection processor.');
       return input.value;
@@ -127,11 +156,18 @@
   // END ACCELERATION STATUS
 
   // BEGIN PREVIEW TRANSPORT
+  const previewText = (en, he) => globalThis.labText?.(en, he) ?? en;
+  const previewSize = (size) => {
+    const dimensions = size.replace('x', ' × ');
+    return previewText(dimensions, '\u2066' + dimensions + '\u2069');
+  };
   // VAPIX HTTP video uses camera authentication and never passes through the
   // inference worker. MJPEG is a bounded fallback for devices/browsers without
   // MP4-over-HTTP playback. Only the most recent decoded JPEG is displayed.
   class MjpegParser {
-    constructor(contentType, onFrame) {
+    constructor(contentType, onFrame, highResolution = false) {
+      this.frameLimit = (highResolution ? 8 : 2) * 1024 * 1024;
+      this.partial = null; this.offset = 0;
       const match = /boundary=(?:"([^"\r\n]+)"|([^;\s]+))/i.exec(contentType || '');
       const boundary = match && (match[1] || match[2]);
       if (!/^multipart\/x-mixed-replace\b/i.test(contentType || '') || !boundary || boundary.length > 200) throw new Error('The camera did not return an MJPEG stream.');
@@ -147,15 +183,22 @@
     }
     push(chunk) {
       if (this.ended) return;
-      if (this.buffer.length + chunk.length > 4 * 1024 * 1024) throw new Error('The camera MJPEG frame exceeds the preview limit.');
-      const combined = new Uint8Array(this.buffer.length + chunk.length);
-      combined.set(this.buffer); combined.set(chunk, this.buffer.length); this.buffer = combined;
+      if (this.buffer.length + chunk.length > this.frameLimit + 2 * 1024 * 1024) throw new Error('The camera MJPEG frame exceeds the preview limit.');
+      if (this.buffer.length) {
+        const combined = new Uint8Array(this.buffer.length + chunk.length);
+        combined.set(this.buffer); combined.set(chunk, this.buffer.length); this.buffer = combined;
+      } else this.buffer = chunk;
       const separator = new Uint8Array([13, 10, 13, 10]);
       while (this.buffer.length) {
         if (this.length !== null) {
-          if (this.buffer.length < this.length) return;
-          const frame = this.buffer.slice(0, this.length);
-          this.buffer = this.buffer.slice(this.length); this.length = null;
+          // Fill one bounded frame in-place. Reallocating a 4K JPEG for each
+          // network chunk quickly becomes more expensive than decoding it.
+          const take = Math.min(this.length - this.offset, this.buffer.length);
+          this.partial.set(this.buffer.subarray(0, take), this.offset);
+          this.offset += take; this.buffer = this.buffer.subarray(take);
+          if (this.offset < this.length) return;
+          const frame = this.partial;
+          this.partial = null; this.offset = 0; this.length = null;
           if (frame[0] !== 0xff || frame[1] !== 0xd8 || frame[frame.length - 2] !== 0xff || frame[frame.length - 1] !== 0xd9) throw new Error('The camera returned an invalid preview image.');
           this.onFrame(frame);
           continue;
@@ -176,8 +219,8 @@
         const headers = new TextDecoder().decode(this.buffer.slice(this.boundary.length, headerEnd));
         const lengths = [...headers.matchAll(/^Content-Length:\s*(\d+)\s*$/gim)];
         const length = lengths.length === 1 ? Number(lengths[0][1]) : 0;
-        if (!/^Content-Type:\s*image\/jpeg\s*$/im.test(headers) || !Number.isSafeInteger(length) || length < 4 || length > 2 * 1024 * 1024) throw new Error('The camera returned unsupported MJPEG frame headers.');
-        this.length = length; this.buffer = this.buffer.slice(headerEnd + 4);
+        if (!/^Content-Type:\s*image\/jpeg\s*$/im.test(headers) || !Number.isSafeInteger(length) || length < 4 || length > this.frameLimit) throw new Error('The camera returned unsupported MJPEG frame headers.');
+        this.length = length; this.partial = new Uint8Array(length); this.buffer = this.buffer.subarray(headerEnd + 4);
       }
     }
   }
@@ -188,13 +231,28 @@
       this.active = false; this.key = ''; this.generation = 0; this.retryCount = 0;
       this.frameUrl = null; this.controller = null; this.watch = null; this.retryTimer = null; this.frameCallback = null;
     }
-    start(mode, resolution) {
+    start(mode, resolution, requestedFps = '25', alternatives) {
       const safeMode = mode === 'mjpeg' ? 'mjpeg' : 'auto';
-      const safeResolution = resolution === '1920x1080' ? resolution : '1280x720';
-      const key = safeMode + ':' + safeResolution;
+      const safeFps = ['0', '1', '5', '10', '15', '25', '30', '50', '60'].includes(String(requestedFps)) ? String(requestedFps) : '25';
+      const valid = (size) => {
+        if (typeof size !== 'string' || !/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(size)) return false;
+        const [w, h] = size.split('x').map(Number);
+        return Math.max(w, h) <= 4096 && Math.min(w, h) <= 3072;
+      };
+      const requested = valid(resolution) ? resolution : '1280x720';
+      const first = {transport: safeMode === 'mjpeg' ? 'mjpeg' : 'h264', resolution: requested};
+      const fallback = Array.isArray(alternatives) ? alternatives : [{transport: 'mjpeg', resolution: requested}];
+      const plan = [first];
+      for (const step of fallback.slice(0, 5)) {
+        if (!valid(step?.resolution) || !(step.transport === 'mjpeg' || (safeMode === 'auto' && step.transport === 'h264'))) continue;
+        if (!plan.some((item) => item.transport === step.transport && item.resolution === step.resolution))
+          plan.push({transport: step.transport, resolution: step.resolution});
+      }
+      const key = JSON.stringify([safeFps, plan]);
       if (this.active && this.key === key) return;
-      this.stop(); this.active = true; this.key = key; this.mode = safeMode; this.resolution = safeResolution; this.retryCount = 0;
-      this.attempt(safeMode === 'mjpeg' ? 'mjpeg' : 'h264');
+      this.stop(); this.active = true; this.key = key; this.mode = safeMode; this.retryCount = 0;
+      this.requested = requested; this.fps = safeFps; this.plan = plan;
+      this.attempt(0);
     }
     stop() {
       this.active = false; this.key = ''; clearTimeout(this.retryTimer); this.retryTimer = null;
@@ -212,22 +270,34 @@
     }
     current(generation) { return this.active && this.generation === generation; }
     detail(fps) {
-      const source = this.transport === 'h264' ? 'Camera H.264' : this.mode === 'auto' ? 'Camera MJPEG fallback' : 'Camera MJPEG';
-      const measured = fps !== null ? ' · ' + fps.toFixed(1) + (this.transport === 'mjpeg' ? ' FPS decoded' : ' FPS displayed') : this.transport === 'h264' && !this.video.requestVideoFrameCallback ? ' · displayed FPS unavailable in this browser' : '';
-      return source + ' · ' + this.resolution.replace('x', ' × ') + ' · up to 25 FPS requested' + measured + (this.transport === 'mjpeg' ? ' · higher network use' : '');
+      const t = previewText;
+      const source = this.transport === 'h264' ? 'H.264' : this.mode === 'auto' ? t('Camera MJPEG fallback', 'שידור חלופי MJPEG') : 'MJPEG';
+      const parts = [source, t('requested ', 'בקשה ') + previewSize(this.requested),
+        this.fps === '0' ? t('camera maximum FPS requested', 'קצב מרבי') : t('up to ' + this.fps + ' FPS requested', 'עד ' + this.fps + ' FPS')];
+      if (this.resolution !== this.requested) parts.push(t('fallback ', 'חלופה ') + previewSize(this.resolution));
+      if (this.lastFrameAt && this.width && this.height) {
+        const actual = this.width + 'x' + this.height;
+        parts.push(t('received ', 'התקבל ') + previewSize(actual) + (actual === '3840x2160' ? ' (4K UHD)' : ''));
+      }
+      if (fps !== null) parts.push(fps.toFixed(1) + (this.transport === 'mjpeg' ? t(' FPS decoded', ' FPS בפענוח') : t(' FPS displayed', ' FPS בתצוגה')));
+      else if (this.transport === 'h264' && !this.video.requestVideoFrameCallback) parts.push(t('displayed FPS unavailable in this browser', 'הדפדפן אינו מדווח על קצב התצוגה'));
+      if (this.transport === 'mjpeg') parts.push(t('higher network use', 'צריכת רשת מוגברת'));
+      return parts.join(' · ');
     }
-    attempt(transport, reason = '') {
+    attempt(index, reason = '') {
       if (!this.active) return;
+      const {transport, resolution} = this.plan[index];
+      this.index = index; this.resolution = resolution; this.width = this.height = 0;
       this.release(); this.transport = transport; this.startedAt = Date.now(); this.lastFrameAt = 0;
       this.frames = 0; this.measuredFrames = 0; this.measuredAt = this.startedAt; this.lastVideoTime = -1;
       const generation = this.generation;
-      this.update('connecting', this.detail(null), reason || 'Opening the camera’s video stream.');
+      this.update('connecting', this.detail(null), reason || previewText('Opening the camera’s video stream.', 'פתיחת שידור המצלמה.'));
       this.watch = setInterval(() => {
         if (!this.current(generation)) return;
         const now = Date.now();
         if (transport === 'h264' && !this.video.requestVideoFrameCallback && this.video.readyState >= 2 && this.video.videoWidth && this.video.currentTime !== this.lastVideoTime) {
-          this.lastVideoTime = this.video.currentTime; this.lastFrameAt = now;
-          this.show();
+          this.lastVideoTime = this.video.currentTime;
+          this.arrived(generation);
         }
         if (transport === 'h264' && this.video.readyState >= 2 && this.lastFrameAt) {
           // Keep a delayed browser from accumulating an ever-growing live buffer.
@@ -240,13 +310,13 @@
           } catch (_) { /* the live range may no longer be seekable */ }
         }
         if ((!this.lastFrameAt && now - this.startedAt > 10000) || (this.lastFrameAt && now - this.lastFrameAt > 8000)) {
-          this.failed(generation, 'No recent video frames arrived.'); return;
+          this.failed(generation, previewText('No recent video frames arrived.', 'לא התקבלה תמונה עדכנית.')); return;
         }
         if (this.lastFrameAt && now - this.measuredAt >= 1000) {
           const canMeasure = transport === 'mjpeg' || !!this.video.requestVideoFrameCallback;
           const fps = canMeasure ? Math.max(0, this.frames - this.measuredFrames) * 1000 / (now - this.measuredAt) : null;
           this.measuredFrames = this.frames; this.measuredAt = now;
-          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), 'Waiting for the camera video to resume.');
+          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), previewText('Waiting for the camera video to resume.', 'ממתין לחידוש השידור.'));
         }
       }, 1000);
       if (transport === 'h264') this.h264(generation); else this.mjpeg(generation);
@@ -256,13 +326,14 @@
     }
     arrived(generation) {
       if (!this.current(generation)) return;
+      if (this.transport === 'h264') { this.width = this.video.videoWidth; this.height = this.video.videoHeight; }
       const first = !this.lastFrameAt; this.lastFrameAt = Date.now(); this.frames += 1; this.retryCount = 0;
       this.show(); if (first) this.update('live', this.detail(null), '');
     }
     h264(generation) {
       const video = this.video;
       const url = new URL('/axis-cgi/media.cgi', location.origin);
-      for (const [key, value] of Object.entries({container: 'mp4', videocodec: 'h264', audio: '0', resolution: this.resolution, fps: '25', videozfpsmode: 'fixed'})) url.searchParams.set(key, value);
+      for (const [key, value] of Object.entries({container: 'mp4', videocodec: 'h264', audio: '0', resolution: this.resolution, fps: this.fps, videozfpsmode: 'fixed'})) url.searchParams.set(key, value);
       video.muted = true;
       video.onloadeddata = () => {
         if (!this.current(generation) || video.readyState < 2 || !video.videoWidth) return;
@@ -272,7 +343,7 @@
         video.hidden = false;
         if (!video.requestVideoFrameCallback) this.arrived(generation);
       };
-      video.onerror = () => this.failed(generation, 'H.264 playback was not available from this camera or browser.');
+      video.onerror = () => this.failed(generation, previewText('H.264 playback was not available from this camera or browser.', 'המצלמה או הדפדפן לא הצליחו להפעיל את שידור H.264.'));
       video.onended = () => this.failed(generation, 'The camera video stream ended.');
       if (video.requestVideoFrameCallback) {
         const next = () => {
@@ -283,7 +354,7 @@
       }
       video.src = url.href;
       const playing = video.play();
-      if (playing?.catch) playing.catch(() => this.failed(generation, 'The browser could not start H.264 playback.'));
+      if (playing?.catch) playing.catch(() => this.failed(generation, previewText('The browser could not start H.264 playback.', 'הדפדפן לא הצליח להפעיל שידור H.264.')));
     }
     async mjpeg(generation) {
       this.controller = new AbortController();
@@ -299,20 +370,25 @@
         try {
           const decoded = new Image(); decoded.src = url; await decoded.decode();
           if (!this.current(generation)) return;
+          this.width = decoded.naturalWidth; this.height = decoded.naturalHeight;
           const previous = this.frameUrl; this.frameUrl = url; this.image.src = url; keep = true;
           if (previous) URL.revokeObjectURL(previous);
           this.arrived(generation);
-        } catch (_) { this.failed(generation, 'A camera video frame could not be decoded.'); }
+        } catch (_) { this.failed(generation, previewText('A camera video frame could not be decoded.', 'לא ניתן לפענח תמונה מהמצלמה.')); }
         finally { if (!keep) URL.revokeObjectURL(url); decoding = false; if (pending && this.current(generation)) decodeLatest(); }
       };
       try {
         const url = new URL('/axis-cgi/mjpg/video.cgi', location.origin);
-        for (const [key, value] of Object.entries({resolution: this.resolution, fps: '25', compression: '35'})) url.searchParams.set(key, value);
+        for (const [key, value] of Object.entries({resolution: this.resolution, fps: this.fps, compression: '35'})) url.searchParams.set(key, value);
         const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
         if (!this.current(generation)) return;
-        if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'Sign in to the camera, then reconnect video.' : 'Camera video returned HTTP ' + response.status + '.');
+        if (response.status === 401 || response.status === 403) {
+          this.failed(generation, previewText('Sign in to the camera, then reconnect video.', 'התחברו למצלמה וחדשו את השידור.'), false); return;
+        }
+        if (!response.ok) throw new Error('Camera video returned HTTP ' + response.status + '.');
         if (!response.body?.getReader) throw new Error('This browser cannot read the camera’s compatibility stream.');
-        const parser = new MjpegParser(response.headers.get('Content-Type'), (frame) => { pending = frame; decodeLatest(); });
+        const [width, height] = this.resolution.split('x').map(Number);
+        const parser = new MjpegParser(response.headers.get('Content-Type'), (frame) => { pending = frame; decodeLatest(); }, width * height > 1920 * 1080);
         reader = response.body.getReader();
         while (this.current(generation)) {
           const result = await reader.read();
@@ -323,27 +399,33 @@
       } catch (error) { if (error.name !== 'AbortError') this.failed(generation, error.message || 'Camera video could not be opened.'); }
       finally { if (reader) { try { await reader.cancel(); } catch (_) { /* connection already closed */ } } }
     }
-    failed(generation, message) {
+    failed(generation, message, allowFallback = true) {
       if (!this.current(generation)) return;
-      if (this.transport === 'h264' && this.mode === 'auto') {
-        this.attempt('mjpeg', message + ' Trying the camera’s MJPEG stream.'); return;
+      const next = this.plan[this.index + 1];
+      if (allowFallback && next) {
+        this.attempt(this.index + 1, message + ' Trying ' + next.transport.toUpperCase() + ' at ' + next.resolution + '.'); return;
       }
-      const transport = this.transport;
+      this.lastFrameAt = 0;
       this.release(); this.retryCount += 1;
       const delay = Math.min(15000, 2000 * 2 ** Math.min(this.retryCount - 1, 3));
       this.update('offline', this.detail(null), message + ' Retrying in ' + Math.round(delay / 1000) + ' seconds.');
-      this.retryTimer = setTimeout(() => { this.retryTimer = null; if (this.active) this.attempt(transport); }, delay);
+      this.retryTimer = setTimeout(() => { this.retryTimer = null; if (this.active) this.attempt(0); }, delay);
     }
   }
   // END PREVIEW TRANSPORT
 
   const cameraPreview = new CameraPreview($('native-video'), $('live-image'), (status, detail, message) => {
     if (isAnalysisView()) return;
-    $('stream-status').textContent = {connecting: 'CONNECTING', live: 'LIVE VIDEO', buffering: 'BUFFERING', offline: 'RETRYING'}[status];
+    $('stream-status').textContent = previewText(
+      {connecting: 'CONNECTING', live: 'LIVE VIDEO', buffering: 'BUFFERING', offline: 'RETRYING'}[status],
+      {connecting: 'מתחבר', live: 'שידור חי', buffering: 'טוען וידאו', offline: 'מנסה שוב'}[status]);
     $('stream-status').className = 'tiny-badge ' + (status === 'live' ? 'live' : 'offline');
     $('preview-detail').textContent = detail;
+    if (cameraPreview.width && cameraPreview.height) {
+      $('video-stage').style.aspectRatio = cameraPreview.width + ' / ' + cameraPreview.height;
+    }
     $('video-empty').hidden = status === 'live' || status === 'buffering';
-    $('video-empty-title').textContent = status === 'offline' ? 'Camera video unavailable' : 'Connecting to camera video';
+    $('video-empty-title').textContent = status === 'offline' ? previewText('Camera video unavailable', 'השידור אינו זמין') : previewText('Connecting to camera video', 'מתחבר לשידור המצלמה');
     $('video-empty-description').textContent = message;
   });
 
@@ -359,31 +441,39 @@
 
   function syncPreview(restart = false) {
     const analysis = isAnalysisView();
-    $('preview-resolution').disabled = analysis;
-    const enabled = state.view === 'live' && !document.hidden && !$('pause-preview').checked;
+    $('preview-resolution').disabled = analysis || !!state.previewDiscovering;
+    if ($('preview-fps')) $('preview-fps').disabled = analysis;
+    const enabled = state.view === 'live' && !document.hidden && !$('pause-preview').checked && !document.documentElement.classList.contains('private-mode');
     if (restart || !enabled || !analysis) cancelAnalysisFrame();
     if (restart || !enabled || (analysis && cameraPreview.active)) cameraPreview.stop();
     if (!enabled) {
       $('live-image').hidden = true; $('video-empty').hidden = false;
-      $('stream-status').textContent = $('pause-preview').checked ? 'PREVIEW PAUSED' : 'PREVIEW STOPPED';
+      $('stream-status').textContent = $('pause-preview').checked ? previewText('PREVIEW PAUSED', 'התצוגה מושהית') : previewText('PREVIEW STOPPED', 'התצוגה הופסקה');
       $('stream-status').className = 'tiny-badge';
-      $('video-empty-title').textContent = 'Preview paused';
-      $('video-empty-description').textContent = 'Resume the preview to open the camera video stream.';
-      $('preview-detail').textContent = 'The preview connection is closed. Analysis on the camera continues.';
+      $('video-empty-title').textContent = previewText('Preview paused', 'התצוגה מושהית');
+      $('video-empty-description').textContent = previewText('Resume the preview to open the camera video stream.', 'חדשו את התצוגה לצפייה במצלמה.');
+      $('preview-detail').textContent = previewText('The preview connection is closed. Analysis on the camera continues.', 'שידור הווידאו נסגר. ניתוח הפנים במצלמה ממשיך.');
       return;
     }
-    $('video-stage').style.aspectRatio = '16 / 9';
+    if (restart || (!state.frameUrl && !cameraPreview.active)) $('video-stage').style.aspectRatio = '16 / 9';
     if (analysis) {
-      $('preview-help').textContent = 'This view pairs each analysis image with its own boxes. Its update rate is limited by inference and the application’s status polling.';
-      $('preview-detail').textContent = 'Analyzed images · exact frame and detection boxes · not the smooth camera stream';
-      $('stream-status').textContent = 'WAITING FOR ANALYSIS'; $('stream-status').className = 'tiny-badge';
+      $('preview-help').textContent = previewText('This view pairs each analysis image with its own boxes. Its update rate is limited by inference and the application’s status polling.', 'כל תמונה מוצגת עם המסגרות שלה. התצוגה מתעדכנת לפי קצב הניתוח והתקשורת עם המצלמה.');
+      $('preview-detail').textContent = previewText('Analyzed images · exact frame and detection boxes · not the smooth camera stream', 'תמונות מנותחות עם מסגרות תואמות');
+      $('stream-status').textContent = previewText('WAITING FOR ANALYSIS', 'ממתין לניתוח'); $('stream-status').className = 'tiny-badge';
       $('video-empty').hidden = !!state.frameUrl;
-      $('video-empty-title').textContent = 'Waiting for an analyzed frame';
-      $('video-empty-description').textContent = 'The preview will update when the analysis engine produces a frame.';
+      $('video-empty-title').textContent = previewText('Waiting for an analyzed frame', 'ממתין לתמונה מנותחת');
+      $('video-empty-description').textContent = previewText('The preview will update when the analysis engine produces a frame.', 'התצוגה תתעדכן עם קבלת תוצאות הניתוח.');
       if (state.snapshot) requestFrame(state.snapshot);
     } else {
-      $('preview-help').textContent = 'Video runs independently of recognition. Any boxes drawn by the camera update at analysis speed. Select Analyzed frames + boxes to inspect the exact frame behind a result.';
-      cameraPreview.start($('preview-mode').value, $('preview-resolution').value);
+      $('preview-help').textContent = previewText('Video runs independently of recognition. Any boxes drawn by the camera update at analysis speed. Select Analyzed frames + boxes to inspect the exact frame behind a result.', 'הווידאו והזיהוי פועלים בקצב נפרד. לבדיקת תוצאה בתמונה המקורית עם מסגרות תואמות, בחרו בתצוגת תמונות מנותחות.');
+      if (state.previewDiscovering) {
+        $('video-empty').hidden = false;
+        $('video-empty-title').textContent = previewText('Reading camera capabilities', 'בדיקת יכולות המצלמה');
+        $('preview-detail').textContent = previewText('Looking up supported video resolutions.', 'איתור רזולוציות הווידאו הנתמכות.');
+        return;
+      }
+      const plan = state.previewPlan?.() || {resolution: $('preview-resolution').value};
+      cameraPreview.start($('preview-mode').value, plan.resolution, $('preview-fps')?.value, plan.alternatives);
       if (state.snapshot && state.connected) renderOverlays(state.snapshot.faces, false);
     }
   }
@@ -412,7 +502,7 @@
     return url;
   }
 
-  async function api(operation, payload) {
+  async function api(operation, payload, params = {}) {
     const mutation = payload !== undefined;
     const controller = new AbortController();
     // One deadline covers the handshake and the write. A failed or interrupted
@@ -452,7 +542,7 @@
         headers['X-FaceLab-Request'] = '1';
         headers['X-FaceLab-CSRF'] = session.csrf_token;
       }
-      const response = await fetch(apiUrl(operation), {
+      const response = await fetch(apiUrl(operation, params), {
         method: mutation ? 'POST' : 'GET',
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
         cache: 'no-store', signal: controller.signal, headers,
@@ -468,7 +558,7 @@
       if (mutation && response.status === 403 && data.error === 'write_session_required') {
         throw new Error('The write session expired or was rejected. Refresh this page with Ctrl+F5 and try again.');
       }
-      if (!response.ok || data.ok === false) throw new Error(data.message || 'The camera could not complete this request (HTTP ' + response.status + ').');
+      if (!response.ok || data.ok === false) throw Object.assign(new Error(data.message || 'The camera could not complete this request (HTTP ' + response.status + ').'), {code: data.error});
       return data;
     } catch (error) {
       if (error.name === 'AbortError') throw new Error(mutation ? 'The camera did not respond in time. Check whether the change was saved before trying again.' : 'The camera did not respond in time. Please try again.');
@@ -619,14 +709,15 @@
   }
 
   function faceLabel(face) {
-    if (face.state === 'recognized') return face.name || 'Known person';
-    if (face.state === 'pending') return 'Confirming';
-    if (face.state === 'low_quality') return 'Quality check';
-    return 'Unknown';
+    if (face.state === 'recognized') return face.name || localText('Known person', 'אדם מוכר');
+    if (face.state === 'pending') return localText('Confirming', 'ממתין לאישור');
+    if (face.state === 'ambiguous') return localText('Ambiguous match', 'התאמה לא חד־משמעית');
+    if (face.state === 'low_quality') return localText('Quality check', 'בדיקת איכות');
+    return localText('Unknown', 'לא מוכר');
   }
 
   function faceClass(face) {
-    return face.state === 'recognized' ? 'known' : face.state === 'low_quality' || face.state === 'pending' ? 'quality' : 'unknown';
+    return face.state === 'recognized' ? 'known' : ['low_quality', 'pending', 'ambiguous'].includes(face.state) ? 'quality' : 'unknown';
   }
 
   function qualityReasons(capture) {
@@ -739,6 +830,7 @@
     });
     $('page-title').textContent = titles[state.view];
     document.title = titles[state.view] + ' · Face Recognition Lab';
+    document.dispatchEvent(new CustomEvent('facelab:view', {detail: state.view}));
     syncPreview();
   }
 
@@ -842,9 +934,10 @@
     if (number(camera.cpu_threads_available) !== null) $('setting-cpu_threads').title = camera.cpu_threads_available + ' CPU threads available; the camera caps the active count automatically.';
     $('nav-capture-count').textContent = integer(status.captures_count ?? snapshot.captures.length);
     $('nav-people-count').textContent = integer(snapshot.people.length);
-    const visibleIds = new Set(snapshot.captures.map((capture) => String(capture.id)));
-    for (const selected of state.selected) if (!visibleIds.has(selected)) state.selected.delete(selected);
-    if (changed('captures', snapshot.captures)) { renderCaptures(); renderRecent(); renderEvents(); }
+    if (changed('captures', snapshot.captures)) {
+      if (!state.historyPage) renderCaptures();
+      renderRecent(); renderEvents();
+    }
     if (changed('people', [snapshot.people, snapshot.groups || []])) {
       renderGroupFilter(); renderPeople();
       if ($('groups-dialog').open && !state.groupsWorking) renderGroups();
@@ -855,7 +948,7 @@
     if (changed('integrations', [snapshot.integrations, snapshot.settings.axis_events_enabled, snapshot.settings.webhook_enabled])) renderIntegrations();
     if (!state.settingsDirty && changed('settings', snapshot.settings)) fillSettings(snapshot.settings);
     const total = status.captures_count ?? snapshot.captures.length;
-    $('capture-storage').textContent = 'Newest ' + snapshot.captures.length + ' of ' + integer(total) + ' captures · ' + bytes(status.storage_bytes) + ' / ' + bytes(status.storage_limit_bytes) + ' · up to ' + snapshot.settings.retention_days + ' days';
+    $('capture-storage').textContent = integer(total) + ' captures · ' + bytes(status.storage_bytes) + ' / ' + bytes(status.storage_limit_bytes) + ' · up to ' + snapshot.settings.retention_days + ' days';
     const policy = status.capture_policy;
     $('capture-policy-summary').hidden = !policy;
     if (policy) $('capture-policy-summary').textContent = 'Clear captures only · Since app start: ' + integer(policy.saved) + ' saved, ' + integer(policy.quality_rejected) + ' observations rejected for quality, ' + integer(policy.duplicates_suppressed) + ' repeats suppressed. Earlier history is retained.';
@@ -869,10 +962,11 @@
     else {
       const fresh = status.running && (number(status.frame_age_seconds) === null || status.frame_age_seconds < 5);
       if (fresh) renderOverlays(snapshot.faces, false);
-      else { $('face-overlays').replaceChildren(); $('live-face-list').replaceChildren(node('span', 'muted small', 'Waiting for recent analysis results.')); }
-      $('frame-timestamp').textContent = (fresh ? 'Latest analysis ' : 'Last analysis ') + time(status.frame_at);
+      else { $('face-overlays').replaceChildren(); $('live-face-list').replaceChildren(node('span', 'muted small', previewText('Waiting for recent analysis results.', 'ממתין לתוצאות הניתוח.'))); }
+      $('frame-timestamp').textContent = (fresh ? previewText('Latest analysis ', 'ניתוח עדכני ') : previewText('Last analysis ', 'ניתוח אחרון ')) + time(status.frame_at);
     }
     syncButtons();
+    document.dispatchEvent(new CustomEvent('facelab:snapshot', {detail: snapshot}));
   }
 
   function updateStreamHealth(snapshot) {
@@ -893,7 +987,7 @@
   }
 
   function requestFrame(snapshot) {
-    if (!isAnalysisView() || !state.connected || document.hidden || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
+    if (!isAnalysisView() || !state.connected || document.hidden || document.documentElement.classList.contains('private-mode') || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
     const sequence = snapshot.status.frame_seq;
     if (sequence === undefined || sequence === null || sequence === state.displayedSeq) return;
     state.requestedFrame = snapshot;
@@ -926,10 +1020,11 @@
       $('live-image').hidden = false;
       $('video-empty').hidden = true;
       if (decoded.naturalWidth && decoded.naturalHeight) $('video-stage').style.aspectRatio = decoded.naturalWidth + ' / ' + decoded.naturalHeight;
+      $('preview-detail').textContent = previewText('Analyzed frame · ', 'תמונה מנותחת · ') + previewSize(decoded.naturalWidth + 'x' + decoded.naturalHeight) + previewText(' preview · synchronized results', ' בתצוגה · תוצאות מסונכרנות');
       state.displayedSeq = snapshot.status.frame_seq;
       state.lastFrameReceived = Date.now();
       renderOverlays(snapshot.faces);
-      $('frame-timestamp').textContent = 'Frame ' + time(snapshot.status.frame_at);
+      $('frame-timestamp').textContent = previewText('Frame ', 'תמונה ') + time(snapshot.status.frame_at);
       $('stream-status').textContent = 'LIVE';
       $('stream-status').className = 'tiny-badge live';
       if (previous) URL.revokeObjectURL(previous);
@@ -938,8 +1033,8 @@
         $('stream-status').textContent = 'RETRYING';
         $('stream-status').className = 'tiny-badge offline';
         if (!state.frameUrl) {
-          $('video-empty-title').textContent = 'Waiting for a camera frame';
-          $('video-empty-description').textContent = 'The application is reachable. The preview will retry automatically.';
+          $('video-empty-title').textContent = previewText('Waiting for a camera frame', 'ממתין לתמונה מהמצלמה');
+          $('video-empty-description').textContent = previewText('The application is reachable. The preview will retry automatically.', 'היישום מחובר. השידור יתחדש אוטומטית.');
         }
       }
     } finally {
@@ -969,13 +1064,17 @@
         fragment.append(overlay);
       }
       const label = node('div', 'live-face-result');
-      label.append(node('span', 'legend-dot ' + faceClass(face)), node('strong', '', faceLabel(face)), node('span', 'muted', 'Detection ' + score(face.detection_score) + ' · Similarity ' + score(face.similarity)));
+      const metrics = [previewText('Detection ', 'איתור ') + score(face.detection_score), previewText('Similarity ', 'דמיון ') + score(face.similarity)];
+      if (number(face.quality?.score) !== null) metrics.push(previewText('Quality ', 'איכות ') + integer(face.quality.score) + '/100');
+      if (face.state === 'pending' && face.required_frames) metrics.push(previewText('Confirmation ', 'אימות ') + integer(face.confirmation_frames) + '/' + integer(face.required_frames));
+      if (face.zone) metrics.push(previewText('Zone ', 'אזור ') + face.zone);
+      label.append(node('span', 'legend-dot ' + faceClass(face)), node('strong', '', faceLabel(face)), node('span', 'muted', metrics.join(' · ')));
       const reasons = qualityReasons(face);
       if (reasons.length) label.append(node('span', 'quality-reasons', reasons.join(', ').replaceAll('_', ' ')));
       labels.append(label);
     }
     $('face-overlays').replaceChildren(fragment);
-    if (!faces.length) labels.append(node('span', 'muted small', 'No face in this analyzed frame.'));
+    if (!faces.length) labels.append(node('span', 'muted small', previewText('No face in this analyzed frame.', 'לא אותרו פנים בתמונה המנותחת.')));
     $('live-face-list').replaceChildren(labels);
   }
 
@@ -998,10 +1097,11 @@
   }
 
   function renderCaptures() {
-    const all = state.snapshot?.captures || [];
+    const t = state.gallery?.t ?? ((en) => en);
+    const all = state.historyPage ?? state.snapshot?.captures ?? [];
     const captures = all.filter((capture) => state.captureFilter === 'all' || (state.captureFilter === 'known' ? capture.state === 'recognized' : capture.state !== 'recognized'));
     if (!captures.length) {
-      emptyState($('capture-grid'), 'captures', all.length ? 'No captures match this filter' : 'Your capture gallery is empty', all.length ? 'Choose All faces to see the latest captures.' : 'Captures appear after a face passes the configured checks.');
+      emptyState($('capture-grid'), 'captures', state.historyPage || all.length ? t('No captures match this filter', 'אין התאמות לחיפוש') : t('Your capture gallery is empty', 'אין תמונות שמורות'), state.historyPage || all.length ? t('Try clearing some filters or change the date range.', 'נסו לשנות את המסננים או את טווח התאריכים.') : t('Captures appear after a face passes the configured checks.', 'תמונות יוצגו לאחר שיעברו את בדיקות האיכות.'));
       return;
     }
     const fragment = document.createDocumentFragment();
@@ -1009,7 +1109,7 @@
       const card = node('article', 'capture-card');
       card.classList.toggle('selected', state.selected.has(String(capture.id)));
       const thumb = node('div', 'thumb-wrap');
-      thumb.append(image('capture', capture.id, 'Face captured ' + time(capture.timestamp, true)), node('span', 'capture-badge ' + faceClass(capture), faceLabel(capture)));
+      thumb.append(image('capture', capture.id, 'Face captured ' + time(capture.timestamp, true)), node('span', 'capture-badge ' + faceClass(capture), capture.state === 'unknown' ? t('Unknown', 'לא מוכר') : faceLabel(capture)));
       const selection = node('label', 'capture-select');
       const checkbox = node('input'); checkbox.type = 'checkbox'; checkbox.checked = state.selected.has(String(capture.id)); checkbox.disabled = !eligible(capture);
       checkbox.dataset.focusKey = 'select-' + capture.id;
@@ -1017,29 +1117,31 @@
       checkbox.addEventListener('change', () => {
         if (checkbox.checked && state.selected.size >= 20) { checkbox.checked = false; toast('Select up to 20 references for one person.', 'error'); return; }
         if (checkbox.checked) state.selected.add(String(capture.id)); else state.selected.delete(String(capture.id));
+        state.gallery?.select(capture, checkbox.checked);
         card.classList.toggle('selected', checkbox.checked); updateSelection();
       });
       selection.append(checkbox); thumb.append(selection);
       const body = node('div', 'capture-card-body');
       body.append(node('div', 'capture-card-title', time(capture.timestamp, true)));
       const scores = node('div', 'score-pair');
-      for (const [label, value] of [['Detection', capture.detection_score], ['Similarity', capture.similarity]]) {
+      for (const [label, value] of [[t('Detection', 'איתור'), capture.detection_score], [t('Similarity', 'דמיון'), capture.similarity]]) {
         const part = node('div'); part.append(node('span', '', label), node('strong', '', score(value))); scores.append(part);
       }
       body.append(scores);
       const quality = capture.quality || {};
-      const qualityText = !eligible(capture) ? enrollmentReasons(capture).join(' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + ' px face · Sharpness ' + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : 'Available for enrollment';
+      const qualityText = !eligible(capture) ? enrollmentReasons(capture).join(' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + t(' px face · Sharpness ', ' פיקסלים · חדות ') + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : 'Available for enrollment';
       body.append(node('p', 'capture-quality', qualityText));
       const actions = node('div', 'capture-actions');
-      const register = onlineButton(node('button', 'button secondary', 'Register face'), !eligible(capture)); register.type = 'button';
+      const register = onlineButton(node('button', 'button secondary', t('Register face', 'רישום פנים')), !eligible(capture)); register.type = 'button';
       register.dataset.focusKey = 'register-' + capture.id;
       register.setAttribute('aria-label', 'Register face captured ' + time(capture.timestamp, true));
       register.addEventListener('click', () => openEnrollment([capture.id]));
       const remove = onlineButton(node('button', 'icon-button')); remove.type = 'button'; remove.setAttribute('aria-label', 'Delete capture from ' + time(capture.timestamp, true)); remove.append(icon('trash'));
       remove.dataset.focusKey = 'delete-' + capture.id;
       remove.addEventListener('click', () => confirm('Delete capture?', 'This removes this captured image from history. Saved person references remain available.', 'Delete capture', async () => {
-        await api('capture_delete', {id: capture.id}); state.selected.delete(String(capture.id)); requestRefresh(); toast('Capture deleted.');
+        await api('capture_delete', {id: capture.id}); state.selected.delete(String(capture.id)); state.gallery?.refresh(); requestRefresh(); toast('Capture deleted.');
       }));
+      state.gallery?.decorateCapture(body, capture, thumb);
       actions.append(register, remove); body.append(actions); card.append(thumb, body); fragment.append(card);
     }
     replaceList($('capture-grid'), fragment);
@@ -1047,15 +1149,18 @@
 
   function updateSelection() {
     $('capture-selection').hidden = !state.selected.size;
-    $('selection-count').textContent = state.selected.size + ' capture' + (state.selected.size === 1 ? '' : 's') + ' selected';
+    $('selection-count').textContent = document.documentElement.lang === 'he' ? 'נבחרו ' + state.selected.size + ' תמונות' : state.selected.size + ' capture' + (state.selected.size === 1 ? '' : 's') + ' selected';
     onlineButton($('register-selected'), !state.selected.size);
+    state.gallery?.pruneSelection();
   }
 
   function renderPeople() {
+    const t = state.gallery?.t ?? ((en) => en);
     const people = state.snapshot?.people || [];
     const query = $('people-search').value.trim().toLocaleLowerCase();
-    const shown = filterPeople(people, query, $('people-group-filter').value);
-    $('people-summary').textContent = integer(people.length) + ' people · ' + integer(people.reduce((total, person) => total + (Number(person.templates) || 0), 0)) + ' references';
+    const results = filterPeople(people, query, $('people-group-filter').value);
+    const shown = state.gallery?.peoplePage(results) ?? results;
+    $('people-summary').textContent = integer(people.length) + t(' people · ', ' אנשים · ') + integer(people.reduce((total, person) => total + (Number(person.templates) || 0), 0)) + t(' references', ' תמונות ייחוס');
     if (!shown.length) { emptyState($('people-grid'), 'people', people.length ? 'No matching people' : 'No one registered yet', people.length ? 'Try another name or group.' : 'Register a clear face from Face captures to create your first person.'); return; }
     const fragment = document.createDocumentFragment();
     for (const person of shown) {
@@ -1064,17 +1169,22 @@
       const avatar = node('div', 'person-avatar', String(person.name || '?').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toLocaleUpperCase());
       const primary = primaryReference(person);
       if (primary || person.portrait_url) { const portrait = image(primary ? 'reference' : 'portrait', primary ? primary.id : person.id, 'Reference portrait for ' + person.name); portrait.addEventListener('error', () => portrait.remove(), {once: true}); avatar.append(portrait); }
-      const title = node('div'); title.append(node('h3', '', person.name || 'Unnamed person'), node('p', 'muted', integer(person.templates) + ' saved reference' + (person.templates === 1 ? '' : 's')));
+      const title = node('div'); title.append(node('h3', '', person.name || 'Unnamed person'), node('p', 'muted', integer(person.templates) + t(' saved reference' + (person.templates === 1 ? '' : 's'), ' תמונות ייחוס')));
       heading.append(avatar, title);
       const footer = node('div', 'person-card-bottom');
-      footer.append(node('span', 'muted small', person.created_at ? 'Added ' + time(person.created_at, true) : 'Stored on this camera'));
-      const manage = onlineButton(node('button', 'button secondary', 'Manage')); manage.type = 'button'; manage.setAttribute('aria-label', 'Manage ' + person.name); manage.addEventListener('click', () => openPerson(person.id)); footer.append(manage);
+      footer.append(node('span', 'muted small', person.created_at ? t('Added ', 'נוסף בתאריך ') + time(person.created_at, true) : t('Stored on this camera', 'שמור במצלמה זו')));
+      const manage = onlineButton(node('button', 'button secondary', t('Manage', 'ניהול'))); manage.type = 'button'; manage.setAttribute('aria-label', 'Manage ' + person.name); manage.addEventListener('click', () => openPerson(person.id)); footer.append(manage);
       manage.dataset.focusKey = 'manage-' + person.id;
       card.append(heading);
       const labels = node('div', 'person-group-tags');
       const groups = (state.snapshot.groups || []).filter((group) => (person.group_ids || []).includes(group.id));
-      if (groups.length) for (const group of groups) labels.append(node('span', 'group-tag', group.name));
-      else labels.append(node('span', 'ungrouped-label', 'Ungrouped'));
+      if (groups.length) for (const group of groups) {
+        const tag = node('span', 'group-tag', group.name);
+        if (/^#[a-f0-9]{6}$/i.test(group.color)) tag.style.borderInlineStart = '4px solid ' + group.color;
+        labels.append(tag);
+      }
+      else labels.append(node('span', 'ungrouped-label', t('Ungrouped', 'ללא קבוצה')));
+      state.gallery?.decoratePerson(heading, person);
       card.append(labels, footer); fragment.append(card);
     }
     replaceList($('people-grid'), fragment);
@@ -1082,14 +1192,23 @@
 
   function renderEvents() {
     const events = state.snapshot.events;
-    $('event-count').textContent = 'Newest ' + events.length + ' events · times shown in your browser’s time zone';
+    $('event-count').textContent = localText('Newest ' + events.length + ' events · times shown in your browser’s time zone', events.length + ' אירועים אחרונים · השעה מוצגת לפי אזור הזמן של הדפדפן');
+    const eventLabels = new Map([
+      ['recognized', localText('Known person', 'אדם מוכר')], ['unknown', localText('Unknown face', 'פנים לא מוכרות')],
+      ['count', localText('Face count', 'מספר פנים')], ['test', localText('Integration test', 'בדיקת חיבור')],
+      ['fault', localText('Analysis stopped', 'הניתוח הופסק')], ['recovered', localText('Analysis resumed', 'הניתוח התחדש')],
+    ]);
     const fragment = document.createDocumentFragment();
     for (const event of events) {
       const row = node('tr');
       const at = node('td', 'event-time', time(event.timestamp, true)); at.title = event.timestamp || '';
-      const type = node('td'); type.append(node('span', 'event-type ' + (event.type === 'recognized' ? 'known' : event.type === 'unknown' ? 'unknown' : ''), event.type === 'recognized' ? 'Known person' : event.type === 'unknown' ? 'Unknown face' : event.type === 'test' ? 'Integration test' : event.type));
-      const person = node('td', '', event.person_name || (event.type === 'unknown' ? 'Unknown' : '—'));
-      const similarity = node('td', '', score(event.similarity));
+      const type = node('td'); type.append(node('span', 'event-type ' + (event.type === 'recognized' ? 'known' : event.type === 'unknown' ? 'unknown' : ''), eventLabels.get(event.type) || event.type));
+      const person = node('td', '', event.type === 'count' ? integer(event.face_count) :
+        event.person_name || (event.type === 'unknown' ? localText('Unknown', 'לא מוכר') : '—'));
+      if (event.zone_id) person.append(node('div', 'muted small', event.zone_id));
+      const identity = ['recognized', 'unknown'].includes(event.type);
+      const similarity = node('td', '', identity ? score(event.similarity) : '—');
+      if (identity && number(event.quality) !== null) similarity.append(node('div', 'muted small', localText('Quality ', 'איכות ') + integer(event.quality) + '/100'));
       const delivery = node('td', 'delivery-cell');
       const results = event.delivery || {};
       for (const channel of ['axis', 'webhook']) {
@@ -1163,11 +1282,16 @@
 
   // BEGIN SETTINGS CONTROLS
   function buildSettings() {
-    for (const [container, key, title, type, min, max, step, description] of fieldDefinitions) {
+    for (const [container, key, labelText, type, min, max, step, help] of fieldDefinitions) {
+      const title = advancedHelp[key] ? localText(labelText, advancedHelp[key][0]) : labelText;
+      const description = advancedHelp[key] ? localText(help, advancedHelp[key][1]) : help;
       const label = node('label', type === 'checkbox' ? 'checkbox-field' : 'field');
       const input = node(type === 'select' ? 'select' : 'input'); input.id = 'setting-' + key; input.name = key; if (type !== 'select') input.type = type; input.disabled = true;
       input.dataset.setting = key;
       if (type === 'number') { input.min = min; input.max = max; input.step = step; input.required = true; }
+      if (advancedChoices[key]) for (const [value, text] of advancedChoices[key]) {
+        const option = node('option', '', text); option.value = value; input.append(option);
+      }
       if (key === 'detector_width') for (const size of [320, 480, 640]) { const option = node('option', '', size + ' px'); option.value = String(size); input.append(option); }
       if (key === 'detector_backend') for (const [value, text] of detectorChoices) { const option = node('option', '', text); option.value = value; input.append(option); }
       if (type === 'url') { input.placeholder = 'https://your-server.example/events'; input.maxLength = 2048; label.classList.add('full-span'); }
@@ -1190,7 +1314,7 @@
     for (const [, key, , type] of fieldDefinitions) {
       const input = $('setting-' + key);
       if (type === 'checkbox') input.checked = !!settings[key]; else input.value = settings[key] ?? (key === 'detector_backend' ? 'cpu' : '');
-      input.disabled = key === 'detector_backend' && settings[key] === undefined;
+      input.disabled = settings[key] === undefined;
     }
     $('setting-webhook_token').value = ''; $('setting-webhook_token').disabled = false;
     $('clear-webhook-token').checked = false; $('clear-webhook-token').disabled = false;
@@ -1228,9 +1352,11 @@
 
   function openEnrollment(ids) {
     if (ids.length > 20) { toast('Select up to 20 reference captures for one person.', 'error'); return; }
-    const captures = ids.map((id) => state.snapshot.captures.find((item) => String(item.id) === String(id))).filter(Boolean);
+    const captures = ids.map((id) => state.gallery?.findCapture(id) ??
+      state.snapshot.captures.find((item) => String(item.id) === String(id))).filter(Boolean);
     if (captures.length !== ids.length) { toast('One of these captures is no longer in the recent list. Select a current capture.', 'error'); requestRefresh(); return; }
     state.enrollIds = captures.map((capture) => capture.id);
+    state.gallery?.enrollmentPreview(captures);
     const capture = captures[0];
     $('enroll-title').textContent = captures.length === 1 ? 'Register this face' : 'Register ' + captures.length + ' references';
     $('enroll-image').src = apiUrl('capture', {id: capture.id});
@@ -1255,7 +1381,7 @@
 
   async function enroll(event) {
     event.preventDefault();
-    if (!state.connected || !state.enrollIds.length || state.enrollIds.some((id) => !eligible(state.snapshot?.captures.find((capture) => capture.id === id) || {}))) {
+    if (!state.connected || !state.enrollIds.length || state.enrollIds.some((id) => !eligible(state.gallery?.findCapture(id) ?? state.snapshot?.captures.find((capture) => capture.id === id) ?? {}))) {
       setError('enroll-error', 'Select a current capture that passes the enrollment quality checks.'); return;
     }
     if (!$('enroll-form').reportValidity()) return;
@@ -1270,7 +1396,7 @@
         payload.name = $('enroll-name').value.trim();
         if (!payload.name) throw new Error('Enter the person’s name.');
       }
-      await api('enroll', payload);
+      await (state.gallery?.checkedWrite ?? api)('enroll', payload);
       $('enroll-dialog').close(); state.selected.clear(); renderCaptures(); updateSelection();
       toast('Reference saved for ' + payload.name + '. The camera will compare new observations with the updated gallery.'); requestRefresh();
     }, 'enroll-error');
@@ -1279,7 +1405,7 @@
   // BEGIN PEOPLE HELPERS
   function filterPeople(people, query, groupId) {
     const search = String(query || '').trim().toLocaleLowerCase();
-    return people.filter((person) => String(person.name || '').toLocaleLowerCase().includes(search) &&
+    return people.filter((person) => [person.name, person.notes].some((field) => String(field || '').toLocaleLowerCase().includes(search)) &&
       (!groupId || (groupId === 'ungrouped' ? !(person.group_ids || []).length : (person.group_ids || []).includes(groupId))));
   }
 
@@ -1377,7 +1503,7 @@
     const person = currentPerson();
     if (!person) { setError('person-error', 'This person is no longer registered. Close this profile and refresh the people list.'); syncProfileControls(); return; }
     const selected = resetFields ? new Set(person.group_ids || []) : new Set([...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value));
-    if (resetFields) { $('person-name').value = person.name; state.profileDirty = false; }
+    if (resetFields) { $('person-name').value = person.name; state.gallery?.fillProfile(person); state.profileDirty = false; }
     $('person-title').textContent = person.name;
     $('person-detail').textContent = integer(person.templates) + ' of 20 reference slots used. Add a photo or select another face capture to improve this person’s references.';
     const primary = primaryReference(person);
@@ -1464,7 +1590,7 @@
       $('photo-upload-title').textContent = 'Checking and adding photo…';
       $('photo-upload-detail').textContent = 'The camera is checking face quality and creating the reference. This can take several seconds.';
       try {
-        const result = await api('person_upload', {person_id: personId, image_base64: imageBase64});
+        const result = await (state.gallery?.checkedWrite ?? api)('person_upload', {person_id: personId, image_base64: imageBase64});
         clearPhotoSelection(); applyPeopleMutation(result); toast('Reference photo added. Future observations will use this reference.');
       } catch (error) { $('photo-upload-title').textContent = 'Photo was not confirmed'; $('photo-upload-detail').textContent = 'Review the message below before trying again.'; throw error; }
     });
@@ -1475,12 +1601,13 @@
     await profileWork($('rename-person'), async () => {
       const payload = profilePayload(state.personId, $('person-name').value,
         [...$('person-groups').querySelectorAll('input:checked')].map((input) => input.value), state.snapshot.groups || []);
+      if (state.gallery) Object.assign(payload, state.gallery.profileFields());
       applyPeopleMutation(await api('person_update', payload)); renderProfile(true); toast('Profile saved.');
     });
   }
 
   function resetGroupEditor() {
-    state.groupEditId = null; $('group-name').value = ''; $('group-name-label').textContent = 'New group name';
+    state.groupEditId = null; if (state.gallery) $('group-color').value = '#65b6ec'; $('group-name').value = ''; $('group-name-label').textContent = 'New group name';
     $('group-save').textContent = 'Create group'; $('group-cancel-edit').hidden = true; setError('groups-error', '');
   }
 
@@ -1491,6 +1618,7 @@
       else onlineButton(button, state.groupsWorking || (!state.groupEditId && button.id === 'group-save' && (state.snapshot?.groups || []).length >= 50));
     });
     $('group-name').disabled = state.groupsWorking || !state.connected;
+    if (state.gallery) $('group-color').disabled = $('group-name').disabled;
   }
 
   function renderGroups() {
@@ -1498,11 +1626,12 @@
     if (!groups.length) fragment.append(node('p', 'muted groups-empty', 'No groups yet. Create your first group above.'));
     for (const group of groups) {
       const row = node('article', 'group-row'); const description = node('div', 'group-row-description');
+      if (/^#[a-f0-9]{6}$/i.test(group.color)) row.style.borderInlineStart = '4px solid ' + group.color;
       const members = Number(group.member_count) || 0;
       description.append(node('h3', '', group.name), node('span', 'muted small', integer(members) + ' ' + (members === 1 ? 'person' : 'people')));
       const actions = node('div', 'toolbar-actions');
       const rename = node('button', 'button secondary', 'Rename'); rename.type = 'button'; rename.setAttribute('aria-label', 'Rename group ' + group.name);
-      rename.addEventListener('click', () => { state.groupEditId = group.id; $('group-name').value = group.name; $('group-name-label').textContent = 'Group name'; $('group-save').textContent = 'Save group'; $('group-cancel-edit').hidden = false; setError('groups-error', ''); syncGroupControls(); $('group-name').focus(); });
+      rename.addEventListener('click', () => { state.groupEditId = group.id; if (state.gallery) $('group-color').value = group.color || '#65b6ec'; $('group-name').value = group.name; $('group-name-label').textContent = 'Group name'; $('group-save').textContent = 'Save group'; $('group-cancel-edit').hidden = false; setError('groups-error', ''); syncGroupControls(); $('group-name').focus(); });
       const remove = node('button', 'icon-button'); remove.type = 'button'; remove.append(icon('trash')); remove.setAttribute('aria-label', 'Delete group ' + group.name);
       remove.addEventListener('click', () => confirm('Delete group?', 'Delete the group “' + group.name + '” and remove it from its members? Registered people and all their photos will remain.', 'Delete group', async () => {
         applyPeopleMutation(await api('group_delete', {id: group.id}));
@@ -1522,6 +1651,7 @@
     try { await busy($('group-save'), async () => {
       if (!name) throw new Error('Enter a group name.');
       const payload = {name}; if (editId) payload.id = editId;
+      if (state.gallery) payload.color = $('group-color').value;
       applyPeopleMutation(await api('group_save', payload)); resetGroupEditor(); toast(editId ? 'Group renamed.' : 'Group created. Assign people from their profile.');
     }, 'groups-error'); } finally { state.groupsWorking = false; syncGroupControls(); }
   }
@@ -1546,9 +1676,9 @@
   }
 
   function exportEvents() {
-    const fields = ['id', 'timestamp', 'type', 'person_name', 'person_id', 'detection_score', 'similarity', 'capture_id', 'axis_status', 'webhook_status', 'webhook_http_status'];
+    const fields = ['id', 'timestamp', 'type', 'person_name', 'person_id', 'group_ids', 'zone_id', 'face_count', 'quality', 'detection_score', 'similarity', 'capture_id', 'axis_status', 'webhook_status', 'webhook_http_status'];
     // Defend against spreadsheet formula interpretation in operator-provided names.
-    const cell = (value) => { let text = String(value ?? ''); if (/^[=+\-@\t\r\n]/.test(text)) text = "'" + text; return '"' + text.replaceAll('"', '""') + '"'; };
+    const cell = (value) => { let text = String(value ?? ''); if (/^\s*[=+\-@]|^[\t\r\n]/.test(text)) text = "'" + text; return '"' + text.replaceAll('"', '""') + '"'; };
     const rows = [fields.map(cell).join(','), ...state.snapshot.events.map((event) => {
       const flat = {...event, axis_status: event.delivery?.axis?.status, webhook_status: event.delivery?.webhook?.status, webhook_http_status: event.delivery?.webhook?.http_status};
       return fields.map((field) => cell(flat[field])).join(',');
@@ -1556,24 +1686,11 @@
     downloadBlob(new Blob(['\ufeff' + rows.join('\r\n')], {type: 'text/csv;charset=utf-8'}), 'face-lab-recent-events-' + new Date().toISOString().slice(0, 10) + '.csv');
   }
 
-  async function exportGallery() {
-    await busy($('export-gallery'), async () => {
-      const gallery = await api('gallery_export');
-      downloadBlob(new Blob([JSON.stringify(gallery, null, 2)], {type: 'application/json'}), 'face-lab-private-gallery-' + new Date().toISOString().slice(0, 10) + '.json');
-      toast('Gallery exported. This file contains private face references; keep it out of public repositories.');
-    });
-  }
+  function exportGallery() { state.gallery?.openBackup(); }
 
-  async function importGallery(event) {
-    const file = event.target.files[0]; event.target.value = ''; if (!file) return;
-    try {
-      if (file.size > 64 * 1024 * 1024) throw new Error('The gallery file is larger than 64 MiB. Choose a Face Recognition Lab gallery export.');
-      let gallery; try { gallery = JSON.parse(await file.text()); } catch (_) { throw new Error('This file is not valid JSON. Choose a gallery export.'); }
-      if (!gallery || typeof gallery !== 'object' || Array.isArray(gallery)) throw new Error('Choose a valid gallery export.');
-      confirm('Replace the face gallery?', 'Importing ' + file.name + ' replaces all registered people and face references on this camera. Export the current gallery first if you want to keep it. Capture history is separate.', 'Replace gallery', async () => {
-        await api('gallery_import', {gallery}); toast('Gallery replaced. New observations will use the imported references.'); requestRefresh();
-      });
-    } catch (error) { toast(error.message, 'error'); }
+  function importGallery(event) {
+    const file = event.target.files[0]; event.target.value = '';
+    if (file) state.gallery?.openBackup(file);
   }
 
   function bind() {
@@ -1628,5 +1745,17 @@
     window.addEventListener('beforeunload', (event) => { if (state.settingsDirty || state.profileDirty) { event.preventDefault(); event.returnValue = ''; } });
   }
 
-  buildSettings(); bind(); navigate(); poll();
+  buildSettings();
+  bind();
+  const lab = Object.freeze({
+    $, state, api, apiUrl, toast, requestRefresh, navigate, syncPreview, renderCaptures, renderPeople,
+    busy, confirm, downloadBlob, onlineButton, updateSelection, applyPeopleMutation,
+    prepareReferencePhoto, setError, renderProfile, currentPerson, clearPhotoSelection, profileWork,
+    markSettingsDirty, node, icon, bytes, time, score, integer, syncButtons, renderEvents,
+  });
+  for (const init of [window.initLabDashboard, window.initLabLive, window.initLabGallery, window.initLabRules]) {
+    if (typeof init === 'function') init(lab);
+  }
+  navigate();
+  poll();
 })();

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 · 2026-12-16 · hardware validation pending
+
+- Negotiate native video and analytics separately, up to 4K UHD. Crop faces at the source, support selective scanning, apply zones before comparison and report negotiated dimensions.
+- Adapt processing to measured cost and drops. Show timing, process memory, CPU and verified detector status. Export a timed diagnostic report.
+- Check exposure, contrast, landmarks and image quality, gate close identity decisions and suppress ambiguous events. Add review labels without automatic enrollment.
+- Add a bilingual dashboard, searchable capture history, richer profiles, dated activation, duplicate warnings, batch enrollment, encrypted backups and previewed merge or replacement.
+- Add scheduled AXIS and webhook rules, count and analysis health events, outbound redaction, bounded retries, HTTPS mirrors and an importable Node-RED example.
+- Keep the 0.3 gallery and SFace model, add pinned detector reuse for local builds, and expand browser, runtime, transport policy and packaging tests.
+
+See [upgrade and validation notes](docs/RELEASE_0.4.0.md).
+
 ## 0.3.0 — ARTPEC-9 DLPU development
 
 - Add a real YuNet detector backend using Larod `a9-dlpu-tflite`. Keep the pinned

@@ -376,14 +376,19 @@ def run(executable: str) -> None:
         values = {"REQUEST_METHOD": "GET", "QUERY_STRING": "op=state", "CONTENT_LENGTH": "0"}
         persistent = fixture.connect(values, keep_connection=True)
         try:
+            # Force the end-of-input record to arrive after PARAMS. If it
+            # gets mistaken for the next BEGIN_REQUEST, request two fails.
+            time.sleep(0.05)
             persistent.sendall(record(5))
             assert receive_response(persistent).startswith(b"Status: 200 OK\r\n")
-            persistent.sendall(record(1, struct.pack("!HB5x", 1, 1)))
-            persistent.sendall(record(4, encode_params(values)))
-            persistent.sendall(record(4))
-            persistent.sendall(record(5))
-            assert receive_response(persistent).startswith(b"Status: 200 OK\r\n")
-            passed += 1
+            for query in ("op=session", "op=history&limit=10&offset=0", "op=state"):
+                persistent.sendall(record(1, struct.pack("!HB5x", 1, 1)))
+                persistent.sendall(record(4, encode_params({**values, "QUERY_STRING": query})))
+                persistent.sendall(record(4))
+                time.sleep(0.02)
+                persistent.sendall(record(5))
+                assert receive_response(persistent).startswith(b"Status: 200 OK\r\n")
+                passed += 1
             assert fixture.stop() < 1500, "An idle persistent connection must remain cancellable"
             passed += 1
         finally:

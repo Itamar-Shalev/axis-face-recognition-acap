@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace face_lab {
 
@@ -34,6 +35,11 @@ struct PerformanceSample {
     double preview_ms = 0;
     double total_ms = 0;
     std::uint64_t skipped_capture_frames = 0;
+    std::string capture_request, capture_note, performance_profile;
+    int target_fps = 0, tile_passes = 0, excluded_faces = 0;
+    int preview_width = 0, preview_height = 0;
+    bool motion_paused = false;
+    std::vector<std::string> capture_resolutions;
 };
 
 // One pending frame, not a FIFO. The consumer takes sole immutable ownership;

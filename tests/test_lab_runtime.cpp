@@ -351,7 +351,7 @@ void test_performance_settings_and_measurements() {
             "Pre-performance settings must load with new defaults and preserve existing values");
 
     for (const auto& bad : std::vector<Json>{
-        {{"analysis_fps", 0}}, {{"analysis_fps", 16}}, {{"analysis_fps", 2.5}}, {{"analysis_fps", "15"}},
+        {{"analysis_fps", 0}}, {{"analysis_fps", 31}}, {{"analysis_fps", 2.5}}, {{"analysis_fps", "15"}},
         {{"cpu_threads", 0}}, {{"cpu_threads", 5}}, {{"cpu_threads", 1.5}},
         {{"detector_width", 400}}, {{"detector_width", 639}}, {{"detector_width", 480.5}},
         {{"max_identity_faces", 0}}, {{"max_identity_faces", 21}}, {{"max_identity_faces", 1.5}}}) {
@@ -833,6 +833,226 @@ void test_frame_backend_measurement_association() {
     require(observed > 0 && associated,
             "Concurrent snapshots must never mix a frame sequence, backend or timing sample");
 }
+void test_v4_profiles_and_merging() {
+    Fixture fixture;
+    post(fixture, "group_save", {{"name", "Invalid"}, {"color", "#12345Z"}}, 400);
+    const auto group = post(fixture, "group_save", {{"name", "Staff"}, {"color", "#0284C7"}}).at("group_id");
+    fixture.runtime->set_upload_processor([](const std::string&, const Json&) {
+        auto clear = sample(3);
+        clear.thumbnail = std::string("\xff\xd8", 2) + std::string(128 * 1024, 'y') + std::string("\xff\xd9", 2);
+        return clear;
+    });
+    const Json upload{{"name", "Synthetic"}, {"image_base64", base64(kJpeg)}, {"group_ids", Json::array({group})},
+                      {"valid_from", "2000-02-29"}, {"valid_until", "2099-01-01"}, {"notes", "דוגמה"}};
+    const auto created = post(fixture, "person_upload", upload);
+    const auto id = created.at("person_id").get<std::string>();
+    require(created.at("people")[0].at("active") && created.at("groups")[0].at("color") == "#0284C7",
+            "New photo enrollment must honor group color and current validity");
+    require(request(fixture, "GET", "portrait", {}, {{"id", id}}).body.size() > 128 * 1024,
+            "High resolution crops must survive private storage");
+    auto duplicate = upload;
+    duplicate["name"] = "Duplicate";
+    const auto conflict = post(fixture, "person_upload", duplicate, 409);
+    require(conflict.at("person_id") == id && conflict.at("error") == "possible_duplicate" &&
+            state(fixture).at("people").size() == 1, "Duplicate warning must not mutate profiles");
+    duplicate["allow_duplicate"] = true;
+    const auto other = post(fixture, "person_upload", duplicate).at("person_id");
+    post(fixture, "person_delete", {{"id", other}});
+    post(fixture, "person_update", {{"id", id}, {"valid_until", "2001-02-29"}}, 400);
+    post(fixture, "person_update", {{"id", id}, {"valid_until", "1998-01-01"}}, 400);
+    post(fixture, "person_update", {{"id", id}, {"notes", std::string(1025, 'x')}}, 400);
+    post(fixture, "person_update", {{"id", id}, {"enabled", "false"}}, 400);
+    const auto before = state(fixture).at("people");
+    post(fixture, "person_update", {{"id", id}, {"enabled", false}});
+    publish(fixture, {sample(3)});
+    require(publish(fixture, {sample(3)})[0].state == "unknown", "Disabled people must not match");
+    post(fixture, "person_update", {{"id", id}, {"enabled", true}, {"valid_until", "2001-01-01"}});
+    publish(fixture, {sample(3)});
+    require(!state(fixture).at("people")[0].at("active").get<bool>() &&
+            publish(fixture, {sample(3)})[0].state == "unknown", "Expired people must not match");
+    post(fixture, "person_update", {{"id", id}, {"valid_until", "2099-01-01"}});
+    fixture.reopen();
+    require(state(fixture).at("people") == before, "Profile metadata must survive a restart");
+    const auto backup = json_response(request(fixture, "GET", "gallery_export"));
+    auto import = Json{{"gallery", backup}, {"mode", "merge"}, {"dry_run", true}};
+    Fixture destination;
+    const auto local = post(destination, "group_save", {{"name", "staff"}}).at("group_id");
+    const auto preview = post(destination, "gallery_import", import);
+    require(preview.at("added") == 1 && preview.at("skipped") == 0 && state(destination).at("people").empty() &&
+            fs::is_empty(destination.directory / "people"), "Import previews must not write images or profiles");
+    import["dry_run"] = false;
+    const auto merged = post(destination, "gallery_import", import);
+    require(merged.at("groups").size() == 1 && merged.at("people")[0].at("group_ids")[0] == local &&
+            merged.at("people")[0].at("notes") == "דוגמה", "Merge must resolve group names and retain metadata");
+    const auto repeated = post(destination, "gallery_import", import);
+    require(repeated.at("skipped") == 1 && repeated.at("total") == 1 &&
+            repeated.at("people") == merged.at("people"), "Merging twice must not create duplicate profiles");
+    import["mode"] = "append";
+    post(destination, "gallery_import", import, 400);
+}
+
+void test_v4_history_and_privacy() {
+    Fixture fixture;
+    const auto id = enroll(fixture, capture(fixture), "Synthetic");
+    const auto group = post(fixture, "group_save", {{"name", "Employees"}}).at("group_id").get<std::string>();
+    post(fixture, "person_update", {{"id", id}, {"group_ids", Json::array({group})}});
+    const Json zone{{"name", "Desk"}, {"mode", "include"}, {"x", 0}, {"y", 0}, {"w", .6}, {"h", .8}};
+    post(fixture, "settings", {{"analysis_fps", 30}, {"zones", Json::array({zone})},
+        {"capture_resolution", "3840x2160"}, {"min_quality_score", 72}});
+    auto face = sample();
+    face.quality_score = 71;
+    require(publish(fixture, {face})[0].state == "low_quality", "Configured quality gate must run before identity");
+    face.quality_score = 81;
+    face.crop_width = 460; face.crop_height = 580;
+    require(publish(fixture, {sample(1, .8F, .8F)}).empty(), "Runtime must reject observations outside the active zone");
+    const auto saved = capture(fixture, face);
+    auto current = state(fixture);
+    const auto& event = current.at("events").front();
+    require(event.at("group_ids") == Json::array({group}) && event.at("zone_id") == "Desk" &&
+            event.at("quality") == 81 && event.at("face_count") == 1, "Rule inputs must agree with the recognized face");
+    const auto day = current.at("captures").front().at("timestamp").get<std::string>().substr(0, 10);
+    auto filters = std::map<std::string, std::string>{{"q", "sYnThEtic"}, {"group_id", group}, {"person_id", id},
+        {"zone", "Desk"}, {"from", day}, {"to", day}, {"min_quality", "81"}, {"min_similarity", "0.8"},
+        {"state", "recognized"}, {"limit", "1"}, {"review", "unreviewed"}};
+    auto history = [&] { return json_response(request(fixture, "GET", "history", {}, filters)); };
+    const auto results = history();
+    require(results.at("total") == 1 && results.at("captures")[0].at("id") == saved &&
+            results.at("captures")[0].at("quality").at("crop_width") == 460 &&
+            results.dump().find("embedding") == std::string::npos, "History must filter saved metadata without vectors");
+    filters["min_quality"] = "82";
+    require(history().at("total") == 0, "Minimum quality filter must apply to the selected frame");
+    filters["min_quality"] = "80";
+    post(fixture, "capture_review", {{"id", saved}, {"review", "wrong"}});
+    fixture.reopen();
+    require(history().at("total") == 0, "Reviewed items must no longer appear as unreviewed after restart");
+    filters["review"] = "wrong";
+    require(history().at("total") == 1, "A false match review must survive restart");
+    post(fixture, "capture_review", {{"id", saved}, {"review", "invalid"}}, 400);
+    for (const auto& bad : std::vector<std::map<std::string, std::string>>{
+            {{"min_quality", "-1"}}, {{"limit", "251"}}, {{"offset", "0.2"}}, {{"min_similarity", "NaN"}},
+            {{"from", "2025-02-29"}}, {{"group_id", "untrusted"}}})
+        json_response(request(fixture, "GET", "history", {}, bad), 400);
+    filters = {{"limit", "1"}, {"offset", "1"}};
+    require(history().at("total") == 2 && history().at("captures").size() == 1 &&
+            history().at("captures").front().at("state") == "unknown", "Pages are newest first with full result count");
+    post(fixture, "settings", {{"save_events", false}, {"save_captures", false}});
+    current = state(fixture);
+    const auto sent = fixture.events.snapshot().axis.sent;
+    publish(fixture, {face});
+    require(publish(fixture, {face})[0].state == "recognized", "Nonrecording mode still allows live recognition");
+    auto stranger = face;
+    stranger.embedding = unit(5);
+    publish(fixture, {stranger});
+    require(publish(fixture, {stranger})[0].state == "unknown" &&
+            fixture.events.snapshot().axis.sent == sent + 2, "No-save mode keeps both configured live events active");
+    fixture.reopen();
+    const auto after = state(fixture);
+    require(current.at("captures") == after.at("captures") && current.at("events") == after.at("events"),
+            "Nonrecording mode must preserve existing data without saving additional observations");
+}
+
+void test_v4_gallery_limits_and_upload_quality() {
+    Fixture fixture;
+    post(fixture, "settings", {{"min_quality_score", 75}});
+    const Json upload{{"name", "Low score"}, {"image_base64", base64(kJpeg)}};
+    for (double score : {74., 101., std::numeric_limits<double>::quiet_NaN()}) {
+        fixture.runtime->set_upload_processor([score](const std::string&, const Json&) {
+            auto value = sample(); value.quality_score = score; return value;
+        });
+        require(post(fixture, "person_upload", upload, 422).at("error") == "photo_quality",
+                "Photo enrollment must independently enforce quality limits");
+    }
+    require(state(fixture).at("people").empty(), "An invalid first photograph must not create an empty profile");
+
+    // Sparse files exercise combined base64 backup size without allocating a
+    // 64 MiB transport body or producing any actual portrait data.
+    auto gallery = legacy_gallery();
+    gallery["people"].clear();
+    for (int i = 0; i < 10; ++i) {
+        Json refs = Json::array(), templates = Json::array();
+        for (int j = 0; j < 20; ++j) {
+            auto number = std::to_string(20 * i + j);
+            auto id = "r" + std::string(32 - number.size(), '0') + number;
+            refs.push_back(id);
+            templates.push_back(unit());
+            std::ofstream image(fixture.directory / "people" / (id + ".jpg"), std::ios::binary);
+            image.seekp(256 * 1024 - 1);
+            image.put('x');
+        }
+        gallery["people"].push_back({{"name", "Profile " + std::to_string(i)}, {"templates", templates},
+                                     {"reference_images", refs}});
+    }
+    { std::ofstream file(fixture.directory / "gallery.json"); file << gallery.dump(); }
+    fixture.reopen();
+    const auto current = state(fixture).at("people");
+    const auto result = post(fixture, "person_update", {{"id", current[0].at("id")}, {"notes", "Extra"}}, 400);
+    require(result.at("message").get<std::string>().find("backup limit") != std::string::npos &&
+            state(fixture).at("people") == current, "Oversized base64 backups must not be committed");
+}
+
+void test_v4_full_synthetic_gallery() {
+    auto gallery = legacy_gallery();
+    gallery["people"].clear();
+    for (int i = 0; i < 1000; ++i) {
+        auto reference = unit(i == 999 ? 0 : 1);
+        gallery["people"].push_back({{"name", "Synthetic " + std::to_string(i)},
+                                     {"templates", Json::array({reference, reference})}});
+    }
+    Fixture fixture(&gallery);
+    post(fixture, "settings", {{"save_captures", false}, {"save_events", false}});
+    const auto start = std::chrono::steady_clock::now();
+    constexpr int iterations = 64;
+    for (int i = 0; i < iterations; ++i) {
+        const auto result = publish(fixture, {sample()});
+        if (i) require(result[0].name == "Synthetic 999", "Last profile must be reachable at both gallery limits");
+    }
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+    std::cout << "Synthetic 1,000 people / 2,000 templates, host runtime only: "
+              << elapsed.count() / iterations << " ms per frame (one vector, no inference, no storage)\n";
+    require(state(fixture).at("people").size() == 1000, "The gallery can list 1,000 profiles");
+}
+
+void test_v4_temporal_guards_and_health() {
+    auto gallery = legacy_gallery();
+    gallery["people"].push_back({{"name", "Similar"}, {"templates", Json::array({unit()})}});
+    Fixture ambiguous(&gallery);
+    post(ambiguous, "settings", {{"match_margin", 0}});
+    for (int i = 0; i < 4; ++i)
+        require(publish(ambiguous, {sample()})[0].state == "ambiguous", "Equal matches must remain ambiguous");
+    auto snapshot = state(ambiguous);
+    require(snapshot.at("captures").empty() && snapshot.at("events").empty() && snapshot.at("faces")[0].at("name") == "",
+            "Ambiguity must suppress names, captures and identity events");
+    Fixture fixture;
+    publish(fixture, {sample()});
+    require(publish(fixture, {sample(1)})[0].state == "pending", "A different face in the same box must restart voting");
+    face_lab::PerformanceSample perf;
+    perf.motion_paused = true;
+    perf.capture_request = "3840x2160";
+    perf.capture_resolutions = {"3840x2160", "1920x1080"};
+    require(fixture.runtime->publish_frame({sample(1)}, kJpeg, 3840, 2160, 7, &perf).empty(),
+            "A pan must discard pending observations");
+    snapshot = state(fixture);
+    require(snapshot.at("camera").at("width") == 3840 &&
+            snapshot.at("status").at("performance").at("capture_resolutions").size() == 2,
+            "Actual source and capabilities must be exposed separately");
+    require(publish(fixture, {sample(1)})[0].state == "pending", "Voting must restart after motion");
+    post(fixture, "events_clear", Json::object());
+    const auto rules = Json::array({{{"type", "fault"}, {"channel", "axis"}},
+        {{"type", "recovered"}, {"channel", "axis"}}, {{"type", "count"}, {"channel", "axis"}}});
+    post(fixture, "settings", {{"event_rules", rules}});
+    fixture.runtime->set_error("Synthetic fault");
+    fixture.runtime->set_error("Repeated fault");
+    fixture.runtime->set_error("");
+    snapshot = state(fixture);
+    require(snapshot.at("events").size() == 2 && snapshot.at("events")[0].at("type") == "recovered" &&
+            snapshot.at("events")[1].at("type") == "fault", "Emit only fault and recovery transitions");
+    publish(fixture, {sample()});
+    require(state(fixture).at("events").size() == 2, "Count changes must be debounced");
+    publish(fixture, {sample()});
+    snapshot = state(fixture);
+    require(snapshot.at("events").front().at("type") == "count" && snapshot.at("events").front().at("face_count") == 1,
+            "A persistent count change must emit a count event");
+}
 }  // namespace
 
 int main() {
@@ -849,6 +1069,11 @@ int main() {
         test_legacy_reference_suffix_migration();
         test_acceleration_status_and_settings();
         test_frame_backend_measurement_association();
+        test_v4_profiles_and_merging();
+        test_v4_history_and_privacy();
+        test_v4_temporal_guards_and_health();
+        test_v4_gallery_limits_and_upload_quality();
+        test_v4_full_synthetic_gallery();
         std::cout << "Passed " << checks << " runtime integration checks\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

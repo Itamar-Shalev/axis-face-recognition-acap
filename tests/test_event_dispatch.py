@@ -107,6 +107,38 @@ class EventDeliveryTests(unittest.TestCase):
         forbidden = {"axis-only", "queue-1", "queue-2", "queue-3", "queue-overflow"}
         self.assertFalse(forbidden.intersection(event_id for _, event_id in received))
 
+    def test_rules_retry_redaction_and_nonretryable_failures(self):
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                received.append((self.path, payload, self.headers["Idempotency-Key"]))
+                status = 403 if self.path == "/denied" else 503 if len(received) == 1 else 204
+                self.send_response(status)
+                self.end_headers()
+
+        with QuietServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.run_client("rules", f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        self.assertEqual([r[0] for r in received], ["/transient", "/transient", "/denied"])
+        self.assertEqual(received[0], received[1])
+        _, event, key = received[0]
+        self.assertEqual(event["event_id"], key)
+        self.assertTrue(event["known"] and event["identity_redacted"])
+        self.assertEqual(event["group_ids"], [])
+        for field in ("person_id", "person_name", "capture_id"):
+            self.assertEqual(event[field], "")
+        self.assertEqual((event["quality"], event["face_count"], event["zone_id"]), (55, 1, "entry"))
+
     def test_tls_chain_and_hostname_verification(self):
         received = []
         cert = Path(self.temp.name) / "localhost.crt"
@@ -124,8 +156,8 @@ class EventDeliveryTests(unittest.TestCase):
 
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                received.append(payload["event_id"])
-                self.send_response(204)
+                received.append((payload["event_id"], self.path, self.headers.get("Authorization")))
+                self.send_response(403 if self.path == "/denied" else 204)
                 self.end_headers()
 
         with QuietServer(("127.0.0.1", 0), Handler) as server:
@@ -139,7 +171,9 @@ class EventDeliveryTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
-        self.assertEqual(received, ["trusted"])
+        self.assertEqual(received, [("trusted", "/", None), ("mirrored", "/", "Bearer primary-only"),
+                                    ("mirrored", "/mirror", None), ("partial", "/", "Bearer primary-only"),
+                                    ("partial", "/denied", None)])
 
 
 if __name__ == "__main__":

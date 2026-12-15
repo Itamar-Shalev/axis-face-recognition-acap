@@ -1,0 +1,167 @@
+[
+  {
+    "id": "fb04000000000001",
+    "type": "tab",
+    "label": "Face Lab · AXIS events",
+    "disabled": false,
+    "info": "Configure FACE_LAB_TOKEN and TLS before deployment. Link the optional MQTT input only to a trusted camera Recognition subscription. See docs/EVENTS.md for details."
+  },
+  {
+    "id": "fb04000000000002",
+    "type": "comment",
+    "z": "fb04000000000001",
+    "name": "Set FACE_LAB_TOKEN, use HTTPS and configure receiver limits before deployment",
+    "x": 330,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "fb04000000000003",
+    "type": "http in",
+    "z": "fb04000000000001",
+    "name": "Face Lab · POST",
+    "x": 150,
+    "y": 150,
+    "wires": [
+      [
+        "fb04000000000005"
+      ]
+    ],
+    "url": "/face-lab/events",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": ""
+  },
+  {
+    "id": "fb04000000000004",
+    "type": "link in",
+    "z": "fb04000000000001",
+    "name": "Trusted AXIS Recognition MQTT input",
+    "x": 155,
+    "y": 250,
+    "wires": [
+      [
+        "fb04000000000005"
+      ]
+    ],
+    "links": []
+  },
+  {
+    "id": "fb04000000000005",
+    "type": "function",
+    "z": "fb04000000000001",
+    "name": "Verify, normalize and deduplicate",
+    "x": 440,
+    "y": 200,
+    "wires": [
+      [
+        "fb04000000000006"
+      ],
+      [
+        "fb04000000000007"
+      ],
+      [
+        "fb04000000000008"
+      ],
+      [
+        "fb04000000000009"
+      ],
+      [
+        "fb04000000000010"
+      ]
+    ],
+    "func": "const http = Boolean(msg.req || msg.res);\nfunction result(code, event) {\n    // Keep req/res only on the HTTP response branch. Never pass request\n    // headers, tokens, or raw untrusted payloads on to downstream nodes.\n    const outputs = [null, null, null, null, null];\n    if (http) {\n        msg.statusCode = code;\n        msg.headers = {'Cache-Control': 'no-store'};\n        msg.payload = {accepted: code === 202, duplicate: code === 200};\n        outputs[0] = msg;\n    }\n    if (event) {\n        const index = event.type === 'recognized' ? 1 : event.type === 'unknown' ? 2 : event.type === 'test' ? 4 : 3;\n        outputs[index] = {topic: 'face-lab/' + event.type, source: http ? 'webhook' : 'mqtt', payload: event};\n    }\n    return outputs;\n}\n\nlet p = msg.payload;\nif (http) {\n    const secret = env.get('FACE_LAB_TOKEN');\n    if (typeof secret !== 'string' || !/^[!-~]{24,512}$/.test(secret)) return result(503);\n    const auth = msg.req?.headers?.authorization;\n    if (typeof auth !== 'string' || auth.length > 519) return result(401);\n    const expected = 'Bearer ' + secret;\n    let mismatch = auth.length ^ expected.length;\n    for (let i = 0; i < 519; ++i) mismatch |= auth.charCodeAt(i) ^ expected.charCodeAt(i);\n    if (mismatch !== 0) return result(401);\n    if (!p || p.application !== 'face_recognition' || p.schema_version !== 1 ||\n        msg.req.headers['idempotency-key'] !== p.event_id) return result(400);\n} else {\n    // Wire only a trusted MQTT In node subscribed to this camera's\n    // Recognition details. Do not replay retained observations on reconnect.\n    if (msg.retain || msg.retained) return null;\n    try {\n        if (Buffer.isBuffer(p)) p = p.toString('utf8');\n        if (typeof p === 'string') p = JSON.parse(p);\n        if (!p || !/^(?:axis:)?CameraApplicationPlatform\\/FaceRecognitionLab\\/Recognition$/.test(p.topic)) return null;\n        p = p.message.data;\n    } catch (_) { return null; }\n}\n\nconst text = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\\x00-\\x1f\\x7f]/.test(value);\nconst numeric = value => typeof value === 'number' ? value :\n    !http && typeof value === 'string' && value.trim().length ? Number(value) : NaN;\nif (!p || !text(p.event_id, 128) || !/^[A-Za-z0-9_.-]+$/.test(p.event_id) ||\n    !['recognized','unknown','count','fault','recovered','test'].includes(p.type) ||\n    !text(p.timestamp, 64) || !/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$/.test(p.timestamp) ||\n    !Number.isFinite(Date.parse(p.timestamp))) return result(400);\nconst known = p.type === 'recognized';\nif (!(known ? [true, 'true', '1', 1] : [false, 'false', '0', 0]).includes(p.known)) return result(400);\nconst quality = numeric(p.quality ?? 0), face_count = numeric(p.face_count ?? 0);\nconst similarity = numeric(p.similarity), detection_score = numeric(p.detection_score);\nif (!Number.isInteger(quality) || quality < 0 || quality > 100 ||\n    !Number.isInteger(face_count) || face_count < 0 || face_count > 4096 ||\n    !(similarity >= -1 && similarity <= 1 && detection_score >= 0 && detection_score <= 1) ||\n    !text(p.zone_id ?? '', 128) || !text(p.capture_id ?? '', 128) ||\n    !text(p.person_name ?? '', 256) || !text(p.person_id ?? '', 128)) return result(400);\nlet groups = p.group_ids ?? [];\nif (!http && typeof groups === 'string') {\n    try { groups = JSON.parse(groups); } catch (_) { return null; }\n}\nif (!Array.isArray(groups) || groups.length > 64 || groups.some(id => !text(id, 128))) return result(400);\nconst now = Date.now();\nconst seen = (context.get('seen') || []).filter(item => item.expires > now);\nif (seen.some(item => item.id === p.event_id)) return result(200);\nseen.push({id: p.event_id, expires: now + 120000});\ncontext.set('seen', seen.slice(-512));\nreturn result(202, {\n    event_id: p.event_id, timestamp: p.timestamp, type: p.type, known,\n    person_id: known ? p.person_id || '' : '', person_name: known ? p.person_name || '' : '',\n    group_ids: known ? groups : [], capture_id: p.capture_id || '', zone_id: p.zone_id || '',\n    quality, face_count, similarity, detection_score\n});",
+    "outputs": 5,
+    "timeout": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "noerr": 0,
+    "outputLabels": [
+      "HTTP response",
+      "Recognized",
+      "Unknown",
+      "Count and analysis health",
+      "Test only"
+    ]
+  },
+  {
+    "id": "fb04000000000006",
+    "type": "http response",
+    "z": "fb04000000000001",
+    "name": "Receipt",
+    "x": 760,
+    "y": 100,
+    "wires": [],
+    "statusCode": "",
+    "headers": {}
+  },
+  {
+    "id": "fb04000000000007",
+    "type": "debug",
+    "z": "fb04000000000001",
+    "name": "Recognized",
+    "x": 760,
+    "y": 160,
+    "wires": [],
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload.type",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto"
+  },
+  {
+    "id": "fb04000000000008",
+    "type": "debug",
+    "z": "fb04000000000001",
+    "name": "Unknown",
+    "x": 760,
+    "y": 220,
+    "wires": [],
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload.type",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto"
+  },
+  {
+    "id": "fb04000000000009",
+    "type": "debug",
+    "z": "fb04000000000001",
+    "name": "Count and health",
+    "x": 760,
+    "y": 280,
+    "wires": [],
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload.type",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto"
+  },
+  {
+    "id": "fb04000000000010",
+    "type": "debug",
+    "z": "fb04000000000001",
+    "name": "Integration test",
+    "x": 760,
+    "y": 340,
+    "wires": [],
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload.type",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto"
+  }
+]

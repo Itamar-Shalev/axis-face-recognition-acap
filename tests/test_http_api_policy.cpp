@@ -60,6 +60,10 @@ Environment post_request(const std::string& op = "settings") {
 
 void test_queries_and_methods() {
     verify(get_request(), 200);
+    verify(get_request("op=history&offset=30&limit=15&q=Door+1&min_quality=80&review=wrong"), 200);
+    verify(get_request("op=history&unknown_field=1"), 400);
+    verify(get_request("op=history&limit=20&limit=1"), 400);
+    verify(get_request("op=state&q=name"), 400);
     for (const auto& operation : face_lab::kGetOperations)
         verify(get_request("op=" + std::string(operation)), 200);
     for (const auto& operation : face_lab::kPostOperations) {
