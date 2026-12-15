@@ -1,0 +1,90 @@
+.gallery-query {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+  align-items: end;
+  gap: 15px 13px;
+  padding: 18px;
+}
+.gallery-query .field, .gallery-metadata .field { min-width: 0; }
+.gallery-query .field > span, .gallery-metadata .field > span { font-size: 11px; color: var(--muted); }
+.gallery-query :is(select, input), .gallery-metadata input[type=date] { min-width: 0; width: 100%; min-height: 37px; padding: 7px 9px; }
+.gallery-query-actions, .gallery-page, .gallery-review { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.gallery-query-actions button { flex: 1; }
+.gallery-page { margin: 16px 0; }
+.gallery-page > span { margin-inline-end: auto; font-variant-numeric: tabular-nums; }
+.gallery-page button { font-size: 11px; padding: 7px 11px; }
+.gallery-review { font-size: 10px; justify-content: space-between; margin: 0 0 12px; color: var(--muted); }
+.gallery-review > span { overflow-wrap: anywhere; }
+.gallery-review select {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px;
+  font-size: 10px;
+  color: var(--text);
+  max-width: 100%;
+}
+.gallery-review:has(option[value=wrong]:checked) select { color: var(--red); }
+.gallery-review:has(option[value=correct]:checked) select, .gallery-person-status.active { color: var(--green); }
+.gallery-person-status { font-size: 10px; color: var(--orange); display: inline-block; margin-top: 6px; }
+.gallery-person-status.scheduled { color: var(--blue); }
+.gallery-metadata { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.gallery-metadata > :is(:first-child, :last-child) { grid-column: 1 / -1; }
+.gallery-metadata textarea {
+  border: 1px solid var(--border);
+  width: 100%;
+  border-radius: 6px;
+  resize: vertical;
+  min-height: 48px;
+  background: #12161b;
+  color: var(--text);
+  padding: 9px;
+  font: inherit;
+}
+#group-form > .group-color-field { flex: 0 0 58px; min-width: 58px; }
+#group-color { cursor: pointer; height: 37px; padding: 3px; }
+#person-dialog .profile-section-heading { flex-wrap: wrap; gap: 8px; }
+#person-dialog .profile-section-heading > div:first-child { flex: 1 1 240px; }
+#person-dialog .profile-section-heading > button { flex: 0 0 auto; }
+.gallery-modal .dialog-body { display: grid; gap: 16px; overflow-wrap: anywhere; }
+.gallery-modal .dialog-body input[type=file] { width: 100%; min-width: 0; white-space: normal; }
+.gallery-modal .reference-strip { max-width: 100%; min-width: 0; margin: 0; }
+.gallery-modal .reference-strip:empty { display: none; }
+.gallery-modal .form-error { margin: 0 23px 16px; }
+.gallery-modal .reference-strip img, #enrollment-strip img { flex: none; object-fit: contain; }
+#enrollment-strip { max-width: 200px; }
+@media (max-width: 760px) {
+  .gallery-query { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px; }
+  .gallery-query-actions { grid-column: 1 / -1; }
+  .gallery-page > span { width: 100%; }
+  .gallery-page > button { flex: 1; }
+  #enrollment-strip { max-width: min(100%, 50vw); }
+}
+@media (max-width: 500px) {
+  .gallery-metadata { grid-template-columns: minmax(0, 1fr); }
+  .gallery-query input[type=date] { font-size: 11px; }
+  .gallery-query label > span { min-height: 20px; }
+  .enroll-preview:has(#enrollment-strip) { flex-wrap: wrap; }
+}
+
+/* Keep filters one tap away on small screens, leaving the first row visible. */
+.gallery-query-actions .gallery-expand { display: none; }
+@media (min-width: 1280px) {
+  .gallery-query { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .gallery-query-actions .gallery-expand { display: inline-flex; }
+  .gallery-query:not(.expanded) > .field:not(:first-child) { display: none; }
+  .gallery-query > .field:first-child { grid-column: 1 / -1; }
+  .gallery-query-actions .button { font-size: 11px; padding: 8px; }
+  .gallery-query-actions .gallery-expand[aria-expanded=true] { border-color: var(--yellow); }
+}
+.gallery-expand-image {
+  position: absolute; inset: 0; cursor: zoom-in; background: transparent; border: 0;
+}
+.gallery-expand-image:focus-visible { outline: 2px solid var(--yellow); outline-offset: -3px; }
+.capture-card .capture-select { z-index: 1; }
+.gallery-lightbox { width: fit-content; min-width: min(330px, 92vw); max-width: 94vw; }
+.gallery-lightbox .dialog-body { gap: 8px; padding-block: 12px; }
+.gallery-lightbox .dialog-body img { max-width: 83vw; max-height: 58dvh; margin-inline: auto; object-fit: contain; }
+.gallery-lightbox h2 { overflow-wrap: anywhere; }
