@@ -1,4 +1,4 @@
-# Installing on another ARTPEC-9 camera
+# Distributing Face Recognition Lab 0.4.0 on ARTPEC-9 cameras
 
 The application package contains program code, GUI assets, public model files
 and licenses. It must not contain enrolled identities, reference photographs,
@@ -6,11 +6,18 @@ captured faces, webhook tokens, camera addresses or device ownership keys.
 Each new camera starts with its own settings and gallery; enroll through its GUI
 or deliberately import a private gallery backup.
 
-The signed [0.2.4 release](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.2.4)
-is the user-confirmed CPU baseline on Q1728, P3288-LVE and Q6355-LE with OS
-13.0.114. Version 0.3.0 is a DLPU development branch: its default package contains
-no calibrated accelerated detector and runs the CPU fallback. A new candidate
-must complete its own hardware acceptance; signing does not change that status.
+Version 0.4.0 preserves the application name and SFace gallery format. A new
+build requires fresh device acceptance and an AXIS signature for ordinary
+installation. Verify the package version and checksum before distributing it.
+
+## Upgrade an existing installation
+
+Back up the gallery privately before updating in place through **Apps → Add app**.
+Keep the existing vendor identity. Uninstalling can remove the app's private data.
+After upgrading, verify the gallery, group memberships, references and saved
+settings. Use HTTPS for encrypted AES-256-GCM gallery backups. The camera limits
+the serialized payload to 63 MiB. Restore previews support merging new people or
+replacing the gallery. See the [camera guide](GUI_GUIDE.md) for details.
 
 ## Two installation paths
 
@@ -91,9 +98,30 @@ publish artifacts, but this project has no automated signing integration with
 the AXIS service. Development iterations can use appropriately authorized
 Developer Mode cameras until the final EAP is ready for signing.
 
-## Building a DLPU candidate package
+## Include the previously calibrated 0.3.0 detector
 
-Follow [the local calibration workflow](ARTPEC9_ACCELERATION.md), then build:
+Keep the original signed installer outside the checkout. From the repository
+root, supply the exact vendor values from the signing account and the path
+to the original signed installer.
+
+```powershell
+py .\scripts\build.py --vendor-id YOUR_ACTUAL_VENDOR_ID --vendor "Exact portal vendor name" --reuse-detector-from "..\signed_Face_Recognition_Lab_0_3_0_aarch64.eap"
+```
+
+The helper checks the full archive against SHA-256
+`40cc4216ccfbc809c4e3457482181d8d46529023c4d82419ad1f522dbe534b41`
+and verifies the model and runtime contract separately. It copies only
+`model/yunet_int8.tflite` and `model/yunet_runtime.json` from that archive.
+This content check applies to one known file. It cannot verify other AXIS
+signatures or transfer a signature to 0.4.0. The resulting EAP is unsigned.
+Use the signing process above before ordinary installation.
+
+## Build with a newly calibrated detector
+
+Choose this path when you have a new real-image calibration. The
+`--dlpu-candidate-dir` and `--reuse-detector-from` options are mutually exclusive.
+Follow [the local calibration workflow](ARTPEC9_ACCELERATION.md), then build
+from the repository root.
 
 ```bash
 python3 scripts/build.py --vendor-id YOUR_VENDOR_ID --vendor "Exact portal vendor name" \
@@ -115,7 +143,7 @@ software compatibility separately in its
 
 This build targets ACAP Native SDK 13 and AXIS OS **13.0.114 or later within major
 version 13**, as declared by its manifest. It uses the camera's video capture,
-overlay, AXIS Event, HTTP and networking facilities. Version 0.3.0 also links
+overlay, AXIS Event, HTTP and networking facilities. Version 0.4.0 also links
 Larod and requests the optional DLPU resource. A compatible packaged TFLite
 candidate can run YuNet on `a9-dlpu-tflite`; SFace remains on the CPU. The presence
 of ARTPEC-9 hardware or the resource declaration alone does not activate that path.
@@ -131,6 +159,12 @@ Install through **Apps > Add app**, start Face Recognition Lab and click **Open*
 Verify the GUI can obtain current frames, capture faces, enroll a reference and
 show stable known/unknown decisions. Check that the configured storage cap is
 respected and that capture retention behaves as expected on that device.
+
+Check the native browser resolution and the actual VDO source independently.
+On a 4K device, verify a 3840 × 2160 source before claiming 4K face crops.
+On smaller devices, verify fallback and the reported dimensions. Measure
+adaptive throughput, skipped frames, and actual detector backend under load.
+SFace stays on the CPU. Run the [camera pipeline checklist](CAMERA_PIPELINE.md).
 
 For integrations, verify native event readiness and actual Rules behaviour.
 Confirm a webhook at the receiving endpoint and MQTT at the broker. Record the
