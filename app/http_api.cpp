@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -387,17 +388,33 @@ HttpResponse process(FCGX_Request& request, const HttpApi::Handler& handler,
                      const std::string& write_token) {
     HttpRequest input;
     std::size_t length = 0;
-    if (auto error = prepare_request(request, input, length, write_token)) return std::move(*error);
-    if (input.op == "session") {
-        HttpResponse response;
-        response.body = "{\"ok\":true,\"csrf_token\":\"" + write_token + "\"}";
-        return response;
+    if (auto error = prepare_request(request, input, length, write_token)) {
+        // Rejected metadata can leave unread input. Never wait for an
+        // untrusted body or carry its records into the next request.
+        request.keepConnection = 0;
+        return std::move(*error);
     }
     if (length > 0) {
         input.body.resize(length);
         const int received = FCGX_GetStr(input.body.data(), static_cast<int>(length), request.in);
-        if (received < 0 || static_cast<std::size_t>(received) != length)
+        if (received < 0 || static_cast<std::size_t>(received) != length) {
+            request.keepConnection = 0;
             return failure(400, "Incomplete request body");
+        }
+    }
+    // Reading Content-Length bytes does not consume the zero-length STDIN
+    // record. It may arrive after PARAMS or after the last data record.
+    // libfcgi frees the reader at Finish, so consume the terminator here
+    // before reusing a connection, even for GET and session requests.
+    if (request.keepConnection &&
+        (FCGX_GetChar(request.in) != EOF || FCGX_GetError(request.in) != 0)) {
+        request.keepConnection = 0;
+        return failure(400, "Invalid FastCGI request body boundary");
+    }
+    if (input.op == "session") {
+        HttpResponse response;
+        response.body = "{\"ok\":true,\"csrf_token\":\"" + write_token + "\"}";
+        return response;
     }
     try {
         return handler(input);
