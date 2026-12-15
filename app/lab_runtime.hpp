@@ -26,6 +26,9 @@ struct FaceSample {
     std::vector<std::string> quality_reasons;
     std::vector<float> embedding;
     std::string thumbnail;
+    double quality_score = -1, brightness = 0, contrast = 0;
+    std::string zone;
+    int crop_width = 0, crop_height = 0;
 };
 
 struct VisibleFace {

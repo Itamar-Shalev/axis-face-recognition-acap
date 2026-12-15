@@ -25,9 +25,9 @@ namespace {
 constexpr const char* kModelSha256 =
     "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 constexpr std::size_t kMaxGalleryBytes = 16U * 1024U * 1024U;
-constexpr std::size_t kMaxPeople = 100;
+constexpr std::size_t kMaxPeople = 1000;
 constexpr std::size_t kMaxTemplatesPerPerson = 20;
-constexpr std::size_t kMaxTotalTemplates = 500;
+constexpr std::size_t kMaxTotalTemplates = 2000;
 constexpr std::size_t kMaxDimension = 4096;
 constexpr std::size_t kMaxNameBytes = 96;
 
@@ -181,7 +181,7 @@ void FaceGallery::reload() {
     const auto dimension = static_cast<std::size_t>(dimension_value);
     const auto entries = storage["people"];
     if (!entries.isSeq() || entries.size() > kMaxPeople) {
-        galleryError("people must be a list containing at most 100 people");
+        galleryError("people must be a list containing at most 1000 people");
     }
 
     std::vector<Person> people;
@@ -202,7 +202,7 @@ void FaceGallery::reload() {
         }
         total_templates += templates.size();
         if (total_templates > kMaxTotalTemplates) {
-            galleryError("the gallery exceeds 500 reference templates");
+            galleryError("the gallery exceeds 2000 reference templates");
         }
         for (const auto& face_template : templates) {
             person.templates.push_back(readTemplate(face_template, dimension));

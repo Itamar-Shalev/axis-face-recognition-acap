@@ -1,4 +1,5 @@
 #include "event_dispatch.hpp"
+#include "event_dispatch_rules.hpp"
 
 #include "third_party/json.hpp"
 
@@ -58,7 +59,7 @@ CURLcode initialize_curl() {
     return result;
 }
 
-bool valid_url(const std::string& value, bool* https, std::string& error) {
+bool valid_url(const std::string& value, bool* https, std::string& error, bool* loopback = nullptr) {
     if (value.empty() || value.size() > 2048 || has_control(value)) {
         error = "Webhook URL must contain 1–2048 characters without control characters.";
         return false;
@@ -79,6 +80,7 @@ bool valid_url(const std::string& value, bool* https, std::string& error) {
     const bool secure = protocol == "https";
     const bool valid = parsed && got_host && host[0] != '\0' &&
                        (secure || protocol == "http") && !got_fragment;
+    if (loopback) *loopback = got_host && (std::string(host) == "127.0.0.1" || std::string(host) == "[::1]");
     curl_free(fragment);
     curl_free(host);
     curl_free(scheme);
@@ -94,10 +96,11 @@ bool valid_url(const std::string& value, bool* https, std::string& error) {
 bool same_webhook(const EventConfig& a, const EventConfig& b) {
     return a.webhook_enabled == b.webhook_enabled && a.webhook_url == b.webhook_url &&
            a.webhook_token == b.webhook_token && a.webhook_timeout_ms == b.webhook_timeout_ms &&
-           a.https_ca_bundle == b.https_ca_bundle;
+           a.https_ca_bundle == b.https_ca_bundle && a.webhook_retries == b.webhook_retries &&
+           a.webhook_mirrors == b.webhook_mirrors;
 }
 
-bool serialize_event(const RecognitionEvent& event, std::string& body, std::string& error) {
+bool serialize_event(const RecognitionEvent& event, bool redact, std::string& body, std::string& error) {
     if (event.id.empty() || event.id.size() > 128 || has_control(event.id) ||
         !std::all_of(event.id.begin(), event.id.end(), [](unsigned char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -106,7 +109,13 @@ bool serialize_event(const RecognitionEvent& event, std::string& body, std::stri
         error = "Event ID is missing or invalid.";
         return false;
     }
-    if ((event.type != "recognized" && event.type != "unknown" && event.type != "test") ||
+    if ((event.type != "recognized" && event.type != "unknown" && event.type != "test" &&
+         event.type != "count" && event.type != "fault" && event.type != "recovered") ||
+        event.quality < 0 || event.quality > 100 || event.face_count < 0 || event.face_count > 4096 ||
+        !routing::clean(event.zone_id, 128) || event.group_ids.size() > 64 ||
+        !std::all_of(event.group_ids.begin(), event.group_ids.end(), [](const auto& id) {
+            return routing::clean(id, 128);
+        }) ||
         (event.channel != "all" && event.channel != "axis" && event.channel != "webhook") ||
         event.timestamp.empty() || event.timestamp.size() > 64 || has_control(event.timestamp) ||
         event.person_id.size() > 128 || event.person_name.size() > 256 ||
@@ -115,7 +124,7 @@ bool serialize_event(const RecognitionEvent& event, std::string& body, std::stri
         !std::isfinite(event.detection_score) || event.detection_score < 0 || event.detection_score > 1 ||
         !std::isfinite(event.similarity) || event.similarity < -1 || event.similarity > 1 ||
         (event.type == "recognized" && (!event.known || event.person_name.empty())) ||
-        (event.type == "unknown" && event.known)) {
+        (event.type != "recognized" && event.known)) {
         error = "Event metadata or model scores are invalid.";
         return false;
     }
@@ -124,9 +133,12 @@ bool serialize_event(const RecognitionEvent& event, std::string& body, std::stri
             {"schema_version", 1}, {"application", "face_recognition"},
             {"event_id", event.id}, {"type", event.type}, {"timestamp", event.timestamp},
             {"known", event.known},
-            {"person_id", event.known ? event.person_id : ""},
-            {"person_name", event.known ? event.person_name : ""},
-            {"capture_id", event.capture_id},
+            {"identity_redacted", redact},
+            {"person_id", event.known && !redact ? event.person_id : ""},
+            {"person_name", event.known && !redact ? event.person_name : ""},
+            {"group_ids", event.known && !redact ? event.group_ids : std::vector<std::string>{}},
+            {"capture_id", redact ? "" : event.capture_id},
+            {"zone_id", event.zone_id}, {"quality", event.quality}, {"face_count", event.face_count},
             {"detection_score", event.detection_score}, {"similarity", event.similarity},
             {"score_semantics", {{"detection_score", "model_confidence"},
                                   {"similarity", "cosine_similarity"},
@@ -178,17 +190,32 @@ public:
         if ((config.webhook_enabled || !config.webhook_url.empty()) &&
             !valid_url(config.webhook_url, nullptr, error)) return false;
 
+        if (config.webhook_retries < 0 || config.webhook_retries > 3 ||
+            !valid_event_setting("webhook_mirrors", config.webhook_mirrors) ||
+            config.rules.size() > 16 || !std::all_of(config.rules.begin(), config.rules.end(), routing::valid_rule)) {
+            error = "Invalid event rule, mirror address or retry limit.";
+            return false;
+        }
+        for (const auto& url : config.webhook_mirrors) {
+            bool https = false;
+            if (!valid_url(url, &https, error) || !https || url == config.webhook_url) {
+                error = "Use distinct HTTPS mirror URLs without credentials, query strings or fragments.";
+                return false;
+            }
+        }
         std::vector<std::pair<std::string, Job>> cancelled;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!same_webhook(config, config_)) {
+            const bool reroute = config.rules != config_.rules || config.redact_identity != config_.redact_identity;
+            if (config.rules != config_.rules) cooldowns_ = {};
+            if (reroute || !same_webhook(config, config_)) {
                 ++webhook_generation_;
                 while (!webhook_queue_.empty()) {
                     cancelled.emplace_back("webhook", std::move(webhook_queue_.front()));
                     webhook_queue_.pop_front();
                 }
             }
-            if (!config.axis_events) {
+            if (reroute || !config.axis_events) {
                 while (!axis_queue_.empty()) {
                     cancelled.emplace_back("axis", std::move(axis_queue_.front()));
                     axis_queue_.pop_front();
@@ -280,24 +307,55 @@ public:
     bool emit(const RecognitionEvent& event) {
         std::string body;
         std::string validation;
-        const bool valid = serialize_event(event, body, validation);
+        std::tm utc{};
+        std::istringstream timestamp(event.timestamp);
+        timestamp >> std::get_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+        // C++ libraries differ on whether get_time sets tm_wday. Compute it
+        // explicitly in UTC and fail closed on invalid schedule timestamps.
+        const bool timed = !timestamp.fail() && timestamp.peek() == EOF && timegm(&utc) != -1;
         bool accepted = false;
         std::vector<EventDelivery> rejected;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            const bool valid = serialize_event(event, config_.redact_identity, body, validation);
+            RecognitionEvent outgoing = event;
+            if (config_.redact_identity || !event.known) {
+                outgoing.person_id.clear();
+                outgoing.person_name.clear();
+                outgoing.group_ids.clear();
+            }
+            if (config_.redact_identity) outgoing.capture_id.clear();
+            const auto now = Clock::now();
             const auto add = [&](const char* channel, bool enabled, std::deque<Job>& queue,
-                                 EventChannelSnapshot& stats, bool available) {
+                                 EventChannelSnapshot& stats, bool available, std::size_t channel_index) {
                 if (!enabled) return;
                 std::string message;
                 std::string status = "failed";
+                std::array<bool, 16> matched{};
+                bool allowed = event.type == "test" ||
+                    (config_.rules.empty() && (event.type == "recognized" || event.type == "unknown"));
+                if (valid && timed && event.type != "test") {
+                    for (std::size_t i = 0; i < config_.rules.size(); ++i) {
+                        const auto& rule = config_.rules[i];
+                        if (now >= cooldowns_[channel_index][i] &&
+                            routing::matches(rule, event, channel, utc.tm_wday, utc.tm_hour * 60 + utc.tm_min))
+                            matched[i] = allowed = true;
+                    }
+                }
                 if (!valid) message = validation;
+                else if (!timed) message = "Event timestamp must be a UTC time.";
                 else if (!running_ || stopping_.load()) message = "Event dispatcher is not running.";
+                else if (!allowed) status = "filtered";
                 else if (!available) message = "Delivery channel is unavailable in this build.";
                 else if (queue.size() >= config_.max_queue) {
                     message = "Event queue is full; this event was not queued.";
                     status = "dropped";
                 } else {
-                    queue.push_back({event, body, Clock::now(), webhook_generation_.load()});
+                    queue.push_back({outgoing, body, now, webhook_generation_.load()});
+                    for (std::size_t i = 0; i < config_.rules.size(); ++i) {
+                        if (matched[i]) cooldowns_[channel_index][i] =
+                            now + std::chrono::seconds(config_.rules[i].cooldown_seconds);
+                    }
                     ++stats.queued;
                     accepted = true;
                     return;
@@ -309,8 +367,8 @@ public:
 #else
             constexpr bool native_available = false;
 #endif
-            add("axis", config_.axis_events && event.channel != "webhook", axis_queue_, snapshot_.axis, native_available);
-            add("webhook", config_.webhook_enabled && event.channel != "axis", webhook_queue_, snapshot_.webhook, curl_available_);
+            add("axis", config_.axis_events && event.channel != "webhook", axis_queue_, snapshot_.axis, native_available, 0);
+            add("webhook", config_.webhook_enabled && event.channel != "axis", webhook_queue_, snapshot_.webhook, curl_available_, 1);
         }
         native_cv_.notify_one();
         webhook_cv_.notify_one();
@@ -343,13 +401,16 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto& stats = channel == "axis" ? snapshot_.axis : snapshot_.webhook;
-            if (status == "sent") ++stats.sent;
-            else if (status == "dropped") ++stats.dropped;
-            else ++stats.failed;
-            stats.last_event_id = id;
-            stats.last_error = error;
-            stats.last_http_status = http_status;
-            stats.last_delivery_at = result.timestamp;
+            if (status == "filtered") ++stats.filtered;
+            else {
+                if (status == "sent") ++stats.sent;
+                else if (status == "dropped") ++stats.dropped;
+                else ++stats.failed;
+                stats.last_event_id = id;
+                stats.last_error = error;
+                stats.last_http_status = http_status;
+                stats.last_delivery_at = result.timestamp;
+            }
             callback = callback_;
         }
         if (callback) {
@@ -385,18 +446,30 @@ private:
                transfer->owner->webhook_generation_.load() != transfer->generation ? 1 : 0;
     }
 
-    void post_webhook(const Job& job, const EventConfig& config) {
+    struct Attempt {
+        std::string error;
+        long status = 0;
+        bool transient = false;
+        curl_off_t retry_after = 0;
+    };
+
+    Attempt post_once(const Job& job, const EventConfig& config, const std::string& url, bool primary) {
         CURL* curl = curl_easy_init();
         if (!curl) {
-            complete(job.event.id, "webhook", "failed", "Could not initialize an HTTP transfer.");
-            return;
+            return {"Could not initialize an HTTP transfer."};
         }
         bool secure = false;
         std::string error;
-        if (!valid_url(config.webhook_url, &secure, error)) {
+        bool loopback = false;
+        if (!valid_url(url, &secure, error, &loopback)) {
             curl_easy_cleanup(curl);
-            complete(job.event.id, "webhook", "failed", error);
-            return;
+            return {error};
+        }
+        // Avoid sending a saved secret over plain HTTP, including settings
+        // migrated from 0.3.0. An invalid destination must not stop inference.
+        if (primary && !config.webhook_token.empty() && !secure && !loopback) {
+            curl_easy_cleanup(curl);
+            return {"Sending a bearer token to a remote receiver requires HTTPS."};
         }
         std::string trust_bundle;
         if (secure) {
@@ -406,8 +479,7 @@ private:
                 trust_bundle = "/etc/ssl/certs/ca-certificates.crt";
             else {
                 curl_easy_cleanup(curl);
-                complete(job.event.id, "webhook", "failed", "HTTPS trust bundle is unavailable; TLS verification was not bypassed.");
-                return;
+                return {"HTTPS trust bundle is unavailable. TLS verification is required."};
             }
         }
         curl_slist* headers = nullptr;
@@ -422,13 +494,13 @@ private:
         add_header("Accept: application/json");
         add_header("Expect:");
         add_header("Idempotency-Key: " + job.event.id);
-        if (!config.webhook_token.empty()) add_header("Authorization: Bearer " + config.webhook_token);
+        if (primary && !config.webhook_token.empty()) add_header("Authorization: Bearer " + config.webhook_token);
         Transfer transfer{this, job.generation, 0, false};
         CURLcode options = CURLE_OK;
         const auto set = [&](CURLoption option, auto value) {
             if (options == CURLE_OK) options = curl_easy_setopt(curl, option, value);
         };
-        set(CURLOPT_URL, config.webhook_url.c_str());
+        set(CURLOPT_URL, url.c_str());
         set(CURLOPT_PROTOCOLS_STR, "http,https");
         set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
         set(CURLOPT_FOLLOWLOCATION, 0L);
@@ -437,7 +509,7 @@ private:
         set(CURLOPT_PROXY, "");  // Explicit app settings, not ambient proxy variables.
         set(CURLOPT_NOSIGNAL, 1L);
         set(CURLOPT_VERBOSE, 0L);
-        set(CURLOPT_USERAGENT, "FaceRecognitionLab/0.2");
+        set(CURLOPT_USERAGENT, "FaceRecognitionLab/0.4.0");
         set(CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min(config.webhook_timeout_ms, 1500)));
         set(CURLOPT_TIMEOUT_MS, static_cast<long>(config.webhook_timeout_ms));
         set(CURLOPT_SSL_VERIFYPEER, 1L);
@@ -456,10 +528,12 @@ private:
         const CURLcode result = headers_ok && options == CURLE_OK ? curl_easy_perform(curl) : CURLE_FAILED_INIT;
         long http_status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+        curl_off_t retry_after = 0;
+        curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &retry_after);
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         if (result == CURLE_OK && http_status >= 200 && http_status < 300) {
-            complete(job.event.id, "webhook", "sent", "", http_status);
+            return {"", http_status};
         } else {
             // Never use CURLOPT_ERRORBUFFER, response bodies, or the URL in
             // diagnostics: all may contain credentials or receiver secrets.
@@ -475,7 +549,50 @@ private:
                 error = "HTTP " + std::to_string(http_status) + "; webhook redirects are not followed.";
             else
                 error = "Webhook receiver returned HTTP " + std::to_string(http_status) + ".";
-            complete(job.event.id, "webhook", "failed", error, http_status);
+            const bool transient = result == CURLE_COULDNT_CONNECT || result == CURLE_COULDNT_RESOLVE_HOST ||
+                result == CURLE_OPERATION_TIMEDOUT || result == CURLE_SEND_ERROR || result == CURLE_RECV_ERROR ||
+                (result == CURLE_OK && (http_status == 408 || http_status == 429 || http_status == 500 ||
+                 http_status == 502 || http_status == 503 || http_status == 504));
+            return {error, http_status, transient, retry_after};
+        }
+    }
+
+    void post_webhook(const Job& job, const EventConfig& config) {
+        const auto cancelled = [&] { return stopping_.load() || job.generation != webhook_generation_.load(); };
+        const auto expiry = job.enqueued + kQueueMaxAge;
+        const auto targets = 1 + config.webhook_mirrors.size();
+        std::size_t succeeded = 0;
+        Attempt primary, failure;
+        for (std::size_t index = 0; index < targets && !cancelled() && Clock::now() < expiry; ++index) {
+            const auto& url = index == 0 ? config.webhook_url : config.webhook_mirrors[index - 1];
+            Attempt result = post_once(job, config, url, index == 0);
+            for (int n = 0; result.transient && n < config.webhook_retries && !cancelled(); ++n) {
+                if (result.retry_after > kQueueMaxAge.count()) break;
+                const auto delay = std::max(std::chrono::milliseconds(250 << n),
+                    std::chrono::milliseconds(1000 * std::max<curl_off_t>(0, result.retry_after)));
+                if (Clock::now() + delay >= expiry) break;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    if (webhook_cv_.wait_for(lock, delay, cancelled) || Clock::now() >= expiry) break;
+                    ++snapshot_.webhook.retries;
+                }
+                result = post_once(job, config, url, index == 0);
+            }
+            if (index == 0) primary = result;
+            if (result.error.empty()) ++succeeded;
+            else if (failure.error.empty()) {
+                failure = result;
+                if (index) failure.error = "Mirror " + std::to_string(index) + ". " + failure.error;
+            }
+        }
+        if (succeeded == targets) complete(job.event.id, "webhook", "sent", "", primary.status);
+        else {
+            if (failure.error.empty())
+                failure.error = cancelled() ? "Delivery cancelled after configuration change or stop."
+                                            : "Delivery expired before all destinations responded.";
+            if (targets > 1) failure.error = std::to_string(succeeded) + "/" + std::to_string(targets) +
+                " destinations acknowledged. " + failure.error;
+            complete(job.event.id, "webhook", "failed", failure.error, failure.status);
         }
     }
 
@@ -507,7 +624,13 @@ private:
     }
 
 #ifndef FACE_LAB_NO_AXEVENT
-    enum NativeIndex : std::size_t { Presence = 0, Recognized = 1, Unknown = 2, Details = 3 };
+    enum NativeIndex : std::size_t { Presence, Recognized, Unknown, Details, Count, Fault, Recovered, NativeCount };
+    static NativeIndex trigger(const RecognitionEvent& event) {
+        if (event.type == "count") return Count;
+        if (event.type == "fault") return Fault;
+        if (event.type == "recovered") return Recovered;
+        return event.known ? Recognized : Unknown;
+    }
     struct NativeSlot {
         Impl* owner = nullptr;
         std::size_t index = 0;
@@ -537,8 +660,10 @@ private:
     }
 
     bool declare_native(std::size_t index, std::string& failure) {
-        static constexpr const char* topics[] = {"FacePresent", "Recognized", "Unknown", "Recognition"};
-        static constexpr const char* names[] = {"Face present", "Recognized person", "Unknown person", "Recognition details"};
+        static constexpr const char* topics[] = {"FacePresent", "Recognized", "Unknown", "Recognition",
+                                                 "FaceCount", "AnalysisFault", "AnalysisRecovered"};
+        static constexpr const char* names[] = {"Face present", "Recognized person", "Unknown person", "Recognition details",
+                                               "Face count changed", "Analysis fault", "Analysis recovered"};
         auto* set = ax_event_key_value_set_new();
         if (!set) { failure = "AXIS event declaration allocation failed."; return false; }
         GError* error = nullptr;
@@ -552,9 +677,14 @@ private:
         if (good) good = ax_event_key_value_set_add_nice_names(set, "topic1", "tnsaxis", "Application", "Face Recognition Lab", &error);
         if (good) good = ax_event_key_value_set_add_nice_names(set, "topic2", "tnsaxis", "Event", names[index], &error);
         if (index == Details) {
-            const char* strings[] = {"event_id", "type", "timestamp", "person_id", "person_name", "capture_id"};
+            const char* strings[] = {"event_id", "type", "timestamp", "person_id", "person_name", "capture_id",
+                                     "zone_id", "group_ids"};
             for (const char* key : strings) {
                 add(key, nullptr, nullptr, AX_VALUE_TYPE_STRING);
+                if (good) good = ax_event_key_value_set_mark_as_data(set, key, nullptr, &error);
+            }
+            for (const char* key : {"face_count", "quality"}) {
+                add(key, nullptr, nullptr, AX_VALUE_TYPE_INT);
                 if (good) good = ax_event_key_value_set_mark_as_data(set, key, nullptr, &error);
             }
             add("known", nullptr, nullptr, AX_VALUE_TYPE_BOOL);
@@ -629,6 +759,11 @@ private:
         add("person_id", event.known ? event.person_id.c_str() : "", AX_VALUE_TYPE_STRING);
         add("person_name", event.known ? event.person_name.c_str() : "", AX_VALUE_TYPE_STRING);
         add("capture_id", event.capture_id.c_str(), AX_VALUE_TYPE_STRING);
+        const auto groups = nlohmann::json(event.group_ids).dump();
+        add("group_ids", groups.c_str(), AX_VALUE_TYPE_STRING);
+        add("zone_id", event.zone_id.c_str(), AX_VALUE_TYPE_STRING);
+        add("quality", &event.quality, AX_VALUE_TYPE_INT);
+        add("face_count", &event.face_count, AX_VALUE_TYPE_INT);
         gboolean known = event.known;
         add("known", &known, AX_VALUE_TYPE_BOOL);
         add("detection_score", &event.detection_score, AX_VALUE_TYPE_DOUBLE);
@@ -665,12 +800,12 @@ private:
     bool native_job_ready(const Job& job) const {
         if (!native_[Details].ready) return false;
         if (job.event.type == "test") return true;
-        return native_[job.event.known ? Recognized : Unknown].ready;
+        return native_[trigger(job.event)].ready;
     }
 
     bool native_job_failed(const Job& job) const {
         if (native_[Details].failed) return true;
-        return job.event.type != "test" && native_[job.event.known ? Recognized : Unknown].failed;
+        return job.event.type != "test" && native_[trigger(job.event)].failed;
     }
 
     void process_native_jobs() {
@@ -697,7 +832,7 @@ private:
                 std::string error;
                 bool sent = true;
                 if (job.event.type != "test")
-                    sent = send_boolean(job.event.known ? Recognized : Unknown, true, job.event.timestamp, error);
+                    sent = send_boolean(trigger(job.event), true, job.event.timestamp, error);
                 // A rich metadata event feeds MQTT subscribers; it deliberately
                 // has multiple data keys and is not the boolean Rules trigger.
                 const bool details_sent = send_details(job.event, error);
@@ -761,7 +896,7 @@ private:
     }
 
     AXEventHandler* handler_ = nullptr;
-    std::array<NativeSlot, 4> native_{};
+    std::array<NativeSlot, NativeCount> native_{};
     bool presence_initialized_ = false;
     bool presence_value_ = false;
     Clock::time_point presence_retry_{};
@@ -774,6 +909,8 @@ private:
     std::thread native_thread_;
     std::deque<Job> webhook_queue_;
     std::deque<Job> axis_queue_;
+    // One deadline per channel and rule, independent of gallery size.
+    std::array<std::array<Clock::time_point, 16>, 2> cooldowns_{};
     EventConfig config_;
     EventSnapshot snapshot_;
     DeliveryCallback callback_;

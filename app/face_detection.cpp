@@ -3,6 +3,7 @@
 // On-camera YuNet detection with supervised ARTPEC-9 DLPU and CPU fallback.
 // SFace remains on the CPU to preserve the installed gallery contract.
 #include "detection_utils.hpp"
+#include "edge_pipeline.hpp"
 #include "recognition.hpp"
 #include "lab_runtime.hpp"
 #include "face_quality.hpp"
@@ -17,6 +18,7 @@
 
 #include <bbox.h>
 #include <vdo-buffer.h>
+#include <vdo-channel.h>
 #include <vdo-error.h>
 #include <vdo-map.h>
 #include <vdo-stream.h>
@@ -44,8 +46,7 @@
 namespace {
 constexpr const char* kAppName = "face_recognition";
 constexpr unsigned int kInput = 1;
-constexpr unsigned int kCaptureWidth = 1280;
-constexpr unsigned int kCaptureHeight = 720;
+namespace edge = face_lab::edge;
 constexpr std::size_t kMaxVisibleFaces = 32;
 volatile sig_atomic_t running = 1;
 volatile sig_atomic_t reload_gallery = 0;
@@ -108,8 +109,8 @@ private:
     VdoBuffer* buffer_;
 };
 
-struct RgbFrame {
-    std::vector<unsigned char> pixels;
+struct CameraFrame {
+    std::unique_ptr<unsigned char[]> pixels;
 };
 
 // The worker alone accesses VDO after start. It returns each VDO buffer as soon
@@ -119,15 +120,17 @@ struct RgbFrame {
 // setNumThreads changes remain confined to the inference thread.
 class CaptureProducer {
 public:
-    CaptureProducer(VdoStream* stream, int fd, unsigned width, unsigned height, unsigned pitch, int fps)
-        : stream_(stream), fd_(fd), width_(width), height_(height), pitch_(pitch),
-          requested_fps_(fps), worker_([this, fps] { produce(fps); }) {}
+    CaptureProducer(VdoStream* stream, int fd, edge::Mode mode, unsigned pitch, int fps)
+        : stream_(stream), fd_(fd), mode_(mode), pitch_(pitch),
+          requested_fps_(fps), applied_fps_(fps), worker_([this, fps] { produce(fps); }) {}
     CaptureProducer(const CaptureProducer&) = delete;
     CaptureProducer& operator=(const CaptureProducer&) = delete;
     ~CaptureProducer() { stop(); }
 
     void request_fps(int fps) { requested_fps_.store(fps); }
-    std::unique_ptr<const RgbFrame> take() {
+    int applied_fps() const { return applied_fps_.load(); }
+    bool refused_rate() const { return refused_rate_.load(); }
+    std::unique_ptr<const CameraFrame> take() {
         return latest_.wait_take(std::chrono::milliseconds(250));
     }
     std::uint64_t skipped() const { return latest_.skipped(); }
@@ -142,13 +145,18 @@ private:
         try {
             Error error;
             auto last_frame = Clock::now();
-            const std::size_t row_bytes = static_cast<std::size_t>(width_) * 3u;
-            const std::size_t required = (static_cast<std::size_t>(height_) - 1u) * pitch_ + row_bytes;
+            const std::size_t row_bytes = mode_.width * (mode_.nv12 ? 1u : 3u);
+            const std::size_t rows = mode_.height + (mode_.nv12 ? mode_.height / 2u : 0u);
+            const std::size_t required = (rows - 1u) * pitch_ + row_bytes;
             while (!stopping_.load()) {
                 const int requested = requested_fps_.load();
                 if (requested != current_fps) {
-                    if (!vdo_stream_set_framerate(stream_, requested, error.out()))
-                        throw std::runtime_error("Cannot update VDO analysis frame rate: " + error.message());
+                    // A refused dynamic change must not kill an otherwise
+                    // usable stream. Retry only on the next target change.
+                    const bool accepted = vdo_stream_set_framerate(stream_, requested, error.out());
+                    if (accepted) applied_fps_.store(requested);
+                    else syslog(LOG_WARNING, "VDO rate change refused: %s", error.message().c_str());
+                    refused_rate_.store(!accepted);
                     current_fps = requested;
                 }
                 if (Clock::now() - last_frame > std::chrono::seconds(15))
@@ -172,11 +180,14 @@ private:
                 VdoFrame* metadata = vdo_buffer_get_frame(frame.get());
                 if (!pixels || !vdo_buffer_is_contiguous(frame.get()) ||
                     vdo_buffer_get_capacity(frame.get()) < required || !metadata || vdo_frame_get_size(metadata) < required)
-                    throw std::runtime_error("Incomplete or non-contiguous RGB frame");
-                auto copy = std::make_unique<RgbFrame>();
-                copy->pixels.resize(row_bytes * height_);
-                for (unsigned row = 0; row < height_; ++row)
-                    std::memcpy(copy->pixels.data() + row * row_bytes, pixels + static_cast<std::size_t>(row) * pitch_, row_bytes);
+                    throw std::runtime_error("Incomplete or non-contiguous camera frame");
+                auto copy = std::make_unique<CameraFrame>();
+                // Avoid zero-initialising an extra 12-25 MB on each frame. All
+                // bytes are written before passing ownership to inference.
+                copy->pixels.reset(new unsigned char[row_bytes * rows]);
+                if (pitch_ == row_bytes) std::memcpy(copy->pixels.get(), pixels, rows * row_bytes);
+                else for (std::size_t row = 0; row < rows; ++row)
+                    std::memcpy(copy->pixels.get() + row * row_bytes, pixels + row * pitch_, row_bytes);
                 if (!frame.release()) throw std::runtime_error("Failed returning VDO frame");
                 last_frame = Clock::now();
                 if (!latest_.publish(std::move(copy))) break;
@@ -186,19 +197,20 @@ private:
 
     VdoStream* stream_;
     int fd_;
-    unsigned width_, height_, pitch_;
-    std::atomic<int> requested_fps_;
+    edge::Mode mode_;
+    unsigned pitch_;
+    std::atomic<int> requested_fps_, applied_fps_;
+    std::atomic<bool> refused_rate_{false};
     std::atomic<bool> stopping_{false};
-    face_lab::LatestFrameBuffer<RgbFrame> latest_;
+    face_lab::LatestFrameBuffer<CameraFrame> latest_;
     // Must be declared last: the worker may run as soon as construction starts.
     std::thread worker_;
 };
 
 struct Observation {
     facelab::NormalizedBox box;
-    int row;
-    bool evaluated = false;
-    facelab::RecognitionResult identity;
+    edge::FaceRow row;
+    edge::ZoneDecision zone;
 };
 
 class Boxes {
@@ -245,9 +257,244 @@ private:
     bool visible_ = false;
 };
 
-struct StopStream {
-    VdoStream* stream;
-    ~StopStream() { vdo_stream_stop(stream); }
+// Camera-wide boxes are optional. A missing/busy overlay channel must not
+// stop recognition, storage or the independent live-view browser overlay.
+class CameraOverlay {
+public:
+    void clear() {
+        if (!boxes_) return;
+        try { boxes_->clear_if_visible(); }
+        catch (const std::exception& error) { failed(error); }
+    }
+    void draw(const std::vector<face_lab::VisibleFace>& visible) {
+        if (!boxes_ && Clock::now() < retry_) return;
+        try {
+            if (!boxes_) boxes_ = std::make_unique<Boxes>();
+            boxes_->draw(visible);
+        } catch (const std::exception& error) { failed(error); }
+    }
+    bool unavailable() const { return !boxes_ && Clock::now() < retry_; }
+private:
+    void failed(const std::exception& error) {
+        syslog(LOG_WARNING, "Camera overlay unavailable: %s", error.what());
+        boxes_.reset();
+        retry_ = Clock::now() + std::chrono::seconds(30);
+    }
+    std::unique_ptr<Boxes> boxes_;
+    Clock::time_point retry_{};
+};
+
+// Discover the analytics source independently of H.264 browser capabilities.
+std::vector<edge::Mode> discover_modes() {
+    std::vector<edge::Mode> modes;
+    Error error;
+    Object<VdoMap> desc(vdo_map_new());
+    vdo_map_set_uint32(desc.get(), "input", kInput);
+    Object<VdoChannel> channel(vdo_channel_get_ex(desc.get(), error.out()));
+    if (!channel) {
+        syslog(LOG_WARNING, "VDO input capabilities unavailable: %s", error.message().c_str());
+        return {};
+    }
+    for (const bool nv12 : {true, false}) {
+        Object<VdoMap> filter(vdo_map_new());
+        vdo_map_set_uint32(filter.get(), "format", nv12 ? VDO_FORMAT_YUV : VDO_FORMAT_RGB);
+        vdo_map_set_string(filter.get(), "select", "all");
+        if (nv12) {
+            vdo_map_set_string(filter.get(), "subformat", "NV12");
+            vdo_map_set_uint32(filter.get(), "pixel.limit", 3840 * 2160);
+        }
+        std::unique_ptr<VdoResolutionSet, decltype(&g_free)> sizes(
+            vdo_channel_get_resolutions(channel.get(), filter.get(), error.out()), g_free);
+        if (!sizes) {
+            syslog(LOG_WARNING, "No %s capability list: %s", nv12 ? "NV12" : "RGB", error.message().c_str());
+            continue;
+        }
+        for (std::size_t i = 0; i < sizes->count; ++i) {
+            const auto& size = sizes->resolutions[i];
+            modes.push_back({size.width, size.height, nv12});
+        }
+    }
+    return edge::candidates(std::move(modes), "auto");
+}
+
+struct CaptureSession {
+    Object<VdoStream> stream;
+    std::unique_ptr<CaptureProducer> capture;
+    ~CaptureSession() {
+        // Join before stopping the underlying VDO stream, including on a live
+        // source change. No stream object is accessed by two threads at once.
+        capture.reset();
+        if (stream) vdo_stream_stop(stream.get());
+    }
+};
+
+std::unique_ptr<CaptureSession> open_capture(edge::Mode mode, int fps) {
+    Error error;
+    Object<VdoMap> settings(vdo_map_new());
+    vdo_map_set_double(settings.get(), "framerate", fps);
+    vdo_map_set_boolean(settings.get(), "dynamic.framerate", TRUE);
+    vdo_map_set_boolean(settings.get(), "socket.blocking", FALSE);
+    vdo_map_set_int32(settings.get(), "socket.timeout_ms", 1000);
+    vdo_map_set_uint32(settings.get(), "buffer.count", 2u);
+    const VdoResolution size{mode.width, mode.height};
+    Object<VdoStream> stream(mode.nv12 ?
+        vdo_stream_nv12_new(settings.get(), kInput, size, error.out()) :
+        vdo_stream_rgb_new(settings.get(), kInput, size, error.out()));
+    if (!stream) throw std::runtime_error("Cannot create VDO stream: " + error.message());
+    Object<VdoMap> info(vdo_stream_get_info(stream.get(), error.out()));
+    if (!info) throw std::runtime_error("Cannot read VDO stream info: " + error.message());
+    const auto width = vdo_map_get_uint32(info.get(), "width", 0);
+    const auto height = vdo_map_get_uint32(info.get(), "height", 0);
+    const auto pitch = vdo_map_get_uint32(info.get(), "pitch", 0);
+    if (width != mode.width || height != mode.height || pitch < width * (mode.nv12 ? 1u : 3u) || pitch > 65536u)
+        throw std::runtime_error("Unexpected VDO dimensions or row pitch");
+    const guint32 fmt = mode.nv12 ? VDO_FORMAT_YUV : VDO_FORMAT_RGB;
+    if (vdo_map_get_uint32(info.get(), "format", fmt) != fmt ||
+        (mode.nv12 && std::strcmp(vdo_map_get_string(info.get(), "subformat", nullptr, ""), "NV12") != 0))
+        throw std::runtime_error("Unexpected camera pixel format");
+    const int fd = vdo_stream_get_fd(stream.get(), error.out());
+    if (fd < 0) throw std::runtime_error("Cannot get VDO stream descriptor: " + error.message());
+    auto session = std::make_unique<CaptureSession>();
+    if (!vdo_stream_start(stream.get(), error.out()))
+        throw std::runtime_error("Cannot start VDO stream: " + error.message());
+    session->stream = std::move(stream);
+    session->capture = std::make_unique<CaptureProducer>(session->stream.get(), fd, mode, pitch, fps);
+    syslog(LOG_INFO, "Face Recognition Lab 0.4.0: VDO %s %ux%u pitch=%u target=%d fps",
+           mode.nv12 ? "NV12" : "RGB", width, height, pitch, fps);
+    return session;
+}
+
+cv::Size fitted(int width, int height, int longest_edge) {
+    const double scale = std::min(1.0, static_cast<double>(longest_edge) / std::max(width, height));
+    return {std::max(1, static_cast<int>(width * scale)), std::max(1, static_cast<int>(height * scale))};
+}
+
+// Detect global scene changes from a small image. Local motion should not stop
+// the pipeline. This is an optional heuristic, not a PTZ position sensor.
+class MotionGuard {
+public:
+    bool paused(const cv::Mat& bgr, bool enabled) {
+        if (!enabled) {
+            previous_.release();
+            until_ = {};
+            return false;
+        }
+        cv::Mat small, gray;
+        cv::resize(bgr, small, cv::Size(64, 36), 0, 0, cv::INTER_LINEAR);
+        cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+        const auto now = Clock::now();
+        if (!previous_.empty()) {
+            cv::Mat change;
+            cv::absdiff(gray, previous_, change);
+            int moving = 0;
+            for (int y : {0, 18}) for (int x : {0, 32})
+                if (cv::countNonZero(change(cv::Rect(x, y, 32, 18)) > 30) > 32 * 18 / 3) ++moving;
+            if (moving >= 3) until_ = now + std::chrono::milliseconds(750);
+        }
+        previous_ = gray;
+        return now < until_;
+    }
+private:
+    cv::Mat previous_;
+    Clock::time_point until_{};
+};
+
+class Analyzer {
+public:
+    Analyzer(const facelab::Config& config, const cv::Ptr<cv::FaceDetectorYN>& detector,
+             face_lab::DlpuDetector& dlpu, facelab::FaceGallery* recognizer)
+        : config_(config), detector_(detector), dlpu_(dlpu), recognizer_(recognizer) {}
+
+    std::vector<face_lab::FaceSample> analyze(const cv::Mat& bgr, const face_lab::Json& options,
+                                              face_lab::PerformanceSample& performance) {
+        std::vector<Observation> observations;
+        const auto detector_begin = Clock::now();
+        const auto threshold = options.at("detection_threshold").get<float>();
+        const auto cpu_width = options.at("detector_width").get<int>();
+        const auto detect = [&](const edge::Region& region) {
+            const cv::Mat source = bgr(cv::Rect(region.x, region.y, region.width, region.height));
+            cv::Size input = source.size();
+            cv::Mat rows;
+            if (dlpu_.detect(source, threshold, config_.nms, config_.top_k, rows))
+                performance.detector_width = face_lab::yunet::kWidth;
+            else if (dlpu_.cpu_allowed()) {
+                input = fitted(source.cols, source.rows, cpu_width);
+                detector_->setInputSize(input);
+                detector_->setScoreThreshold(threshold);
+                cv::resize(source, cpu_input_, input, 0, 0, cv::INTER_AREA);
+                detector_->detect(cpu_input_, rows);
+                performance.detector_width = std::max(input.width, input.height);
+            } else return;
+            if (rows.empty()) return;
+            if (rows.type() != CV_32FC1 || rows.cols != 15)
+                throw std::runtime_error("Unexpected YuNet output shape");
+            for (int row = 0; row < rows.rows; ++row) {
+                Observation face{};
+                std::copy_n(rows.ptr<float>(row), 15, face.row.begin());
+                if (face.row[14] < threshold || !edge::map_row(face.row, region, input.width, input.height,
+                                                               bgr.cols, bgr.rows, face.box)) continue;
+                face.zone = edge::zone_for(face.box, options.at("zones"));
+                if (!face.zone.allow || std::min(face.row[2], face.row[3]) < face.zone.min_size) {
+                    ++performance.excluded_faces;
+                    continue;
+                }
+                observations.push_back(std::move(face));
+            }
+        };
+        if (!performance.motion_paused) {
+            detect({0, 0, bgr.cols, bgr.rows});
+            if ((options.at("tiling").get<bool>() || performance.performance_profile == "quality") &&
+                std::max(bgr.cols, bgr.rows) >= 1000 && (dlpu_.status().active() || dlpu_.cpu_allowed())) {
+                detect(edge::tile(bgr.cols, bgr.rows, tile_index_++));
+                performance.tile_passes = 1;
+            }
+        }
+        // In required-DLPU mode, suppress partial results on a failed tile.
+        if (!dlpu_.cpu_allowed() && !dlpu_.status().active()) observations.clear();
+        performance.detector_backend = dlpu_.status().detector_backend;
+        std::stable_sort(observations.begin(), observations.end(), [](const auto& a, const auto& b) {
+            return a.row[14] > b.row[14];
+        });
+        std::vector<Observation> kept;
+        for (const auto& face : observations) {
+            if (std::none_of(kept.begin(), kept.end(), [&](const auto& other) {
+                return edge::iou(other.box, face.box) > std::min(.50F, config_.nms);
+            })) kept.push_back(face);
+            if (kept.size() >= kMaxVisibleFaces) break;
+        }
+        std::stable_sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) {
+            return edge::area(a.box) > edge::area(b.box);
+        });
+        const auto recognition_begin = Clock::now();
+        performance.detector_ms = std::chrono::duration<double, std::milli>(recognition_begin - detector_begin).count();
+        std::vector<face_lab::FaceSample> samples;
+        const auto limit = options.at("max_identity_faces").get<std::size_t>();
+        std::size_t evaluated = 0;
+        for (auto& face : kept) {
+            const cv::Mat row(1, 15, CV_32FC1, face.row.data());
+            auto sample = face_lab::measure_face(bgr, row, face.box, options, recognizer_ && evaluated < limit && options.at("save_captures").get<bool>());
+            sample.zone = face.zone.name;
+            if (sample.quality_reasons.empty()) {
+                if (!recognizer_) sample.quality_reasons.push_back("recognition_disabled");
+                else if (evaluated >= limit) sample.quality_reasons.push_back("processing_limit");
+                else {
+                    sample.embedding = recognizer_->extract(bgr, row);
+                    if (sample.embedding.empty()) sample.quality_reasons.push_back("alignment_failed");
+                    ++evaluated;
+                }
+            }
+            samples.push_back(std::move(sample));
+        }
+        performance.recognition_ms = std::chrono::duration<double, std::milli>(Clock::now() - recognition_begin).count();
+        return samples;
+    }
+private:
+    const facelab::Config& config_;
+    cv::Ptr<cv::FaceDetectorYN> detector_;
+    face_lab::DlpuDetector& dlpu_;
+    facelab::FaceGallery* recognizer_;
+    cv::Mat cpu_input_;
+    unsigned tile_index_ = 0;
 };
 
 void help() {
@@ -263,7 +510,7 @@ void help() {
         "  --match-threshold 0..1     Legacy option; set matching threshold in GUI\n"
         "  --no-recognition           Detection-only diagnostic mode\n"
         "  --help                     Show this help\n"
-        "Capture requests RGB 1280x720; detector longest side 640. Up to 32 faces have boxes.\n"
+        "Automatic VDO capture up to 3840x2160. Detector longest side up to 640. Up to 32 faces have boxes.\n"
         "Recognition checks the largest faces first, up to --max-faces.\n"
         "SIGHUP reloads the gallery. SIGTERM/SIGINT clear the overlay and stop.\n";
 }
@@ -308,69 +555,108 @@ int run(const facelab::Config& config) {
     dlpu.update(initial_options.at("detector_backend").get<std::string>());
     runtime.record_acceleration(dlpu.status());
 
-    Error error;
-    Object<VdoMap> settings(vdo_map_new());
-    const int initial_fps = initial_options.at("analysis_fps").get<int>();
-    vdo_map_set_double(settings.get(), "framerate", initial_fps);
-    vdo_map_set_boolean(settings.get(), "dynamic.framerate", TRUE);
-    vdo_map_set_boolean(settings.get(), "socket.blocking", FALSE);
-    // Buffer return and stream-control calls are synchronous even with
-    // nonblocking capture. Bound these so producer stop/join cannot hang.
-    vdo_map_set_int32(settings.get(), "socket.timeout_ms", 1000);
-    vdo_map_set_uint32(settings.get(), "buffer.count", 2u);
-    Object<VdoStream> stream(vdo_stream_rgb_new(
-        settings.get(), kInput, VdoResolution{kCaptureWidth, kCaptureHeight}, error.out()));
-    if (!stream) throw std::runtime_error("Cannot create RGB VDO stream: " + error.message());
-    Object<VdoMap> info(vdo_stream_get_info(stream.get(), error.out()));
-    if (!info) throw std::runtime_error("Cannot read VDO stream info: " + error.message());
-    const auto width = vdo_map_get_uint32(info.get(), "width", 0);
-    const auto height = vdo_map_get_uint32(info.get(), "height", 0);
-    const auto pitch = vdo_map_get_uint32(info.get(), "pitch", 0);
-    if (width == 0 || height == 0 || width > 4096 || height > 4096 || pitch < width * 3u || pitch > 65536u)
-        throw std::runtime_error("Unexpected RGB frame dimensions or row pitch");
-    if (vdo_map_get_uint32(info.get(), "format", VDO_FORMAT_RGB) != VDO_FORMAT_RGB)
-        throw std::runtime_error("VDO did not return packed RGB24");
-    int detector_width = initial_options.at("detector_width").get<int>();
-    const auto input_size = [&](int longest_edge) {
-        const double scale = std::min(1.0, static_cast<double>(longest_edge) / std::max(width, height));
-        return cv::Size(std::max(1, static_cast<int>(width * scale)), std::max(1, static_cast<int>(height * scale)));
-    };
-    cv::Size detector_size = input_size(detector_width);
-    detector->setInputSize(detector_size);
-    const int fd = vdo_stream_get_fd(stream.get(), error.out());
-    if (fd < 0) throw std::runtime_error("Cannot get VDO stream descriptor: " + error.message());
-    Boxes boxes;
-    if (!vdo_stream_start(stream.get(), error.out()))
-        throw std::runtime_error("Cannot start VDO stream: " + error.message());
-    StopStream stop{stream.get()};
-    // Destruction joins this producer before StopStream stops/frees VDO.
-    CaptureProducer capture(stream.get(), fd, width, height, pitch, initial_fps);
-    syslog(LOG_INFO, "Face Recognition Lab 0.3.0: RGB %ux%u pitch=%u, CPU detector %dx%d, CPU threads=%d, requested_fps=%d. Open Apps > Face Recognition Lab > Open.",
-        width, height, pitch, detector_size.width, detector_size.height, cpu_threads, initial_fps);
+    CameraOverlay boxes;
+    Analyzer analyzer(config, detector, dlpu, recognizer.get());
+    MotionGuard motion;
+    edge::RateControl control;
+    std::unique_ptr<CaptureSession> session;
+    std::string request, source_note;
+    std::vector<edge::Mode> modes;
+    std::vector<std::string> available;
+    std::size_t candidate = 0;
+    std::uint64_t skipped_prior = 0, last_skipped = 0;
+    bool source_fault = false;
+    unsigned good_frames = 0;
     auto last_frame = Clock::now();
     auto last_report = last_frame;
     std::size_t processed = 0;
     double total_ms = 0;
-    cv::Mat bgr, detection_image;
+    cv::Mat bgr, preview_image;
+    const auto close_session = [&] {
+        if (session) skipped_prior += session->capture->skipped();
+        last_skipped = skipped_prior;
+        session.reset();
+        good_frames = 0;
+        bgr.release();
+        motion = MotionGuard{};
+        control = edge::RateControl{};
+        boxes.clear();
+        runtime.set_running(false);
+    };
     while (running) {
         if (reload_gallery) {
             reload_gallery = 0;
             runtime.reload_gallery();
-            boxes.clear_if_visible();
+            boxes.clear();
             syslog(LOG_INFO, "Private gallery reloaded");
         }
         if (Clock::now() - last_frame > std::chrono::seconds(2)) {
-            boxes.clear_if_visible();
+            boxes.clear();
             events.set_presence(false);
         }
         const auto options = runtime.settings();
+        if (!options.at("camera_overlay").get<bool>()) boxes.clear();
         dlpu.update(options.at("detector_backend").get<std::string>());
         runtime.record_acceleration(dlpu.status());
+        const auto requested_source = options.at("capture_resolution").get<std::string>();
+        if (request != requested_source || candidate >= modes.size()) {
+            close_session();
+            request = requested_source;
+            const auto supported = discover_modes();
+            available = edge::names(supported);
+            modes = edge::candidates(supported, request);
+            // Older firmware may expose neither channel list. Retain the 0.3
+            // path as a last resort without claiming it is advertised.
+            if (modes.empty()) modes.push_back({1280, 720, false});
+            candidate = 0;
+        }
+        const auto mode = modes.at(candidate);
+        const int width = static_cast<int>(mode.width), height = static_cast<int>(mode.height);
         const int requested_fps = options.at("analysis_fps").get<int>();
-        capture.request_fps(requested_fps);
-        auto frame = capture.take();
+        const auto profile = options.at("performance_profile").get<std::string>();
+        const int target_fps = control.configure(profile, requested_fps);
+        std::unique_ptr<const CameraFrame> frame;
+        try {
+            if (!session) {
+                try {
+                    session = open_capture(mode, target_fps);
+                } catch (const std::runtime_error&) {
+                    // Some cameras only accept high resolution at lower FPS.
+                    // Try preserving the preferred dimensions before reducing
+                    // them. The producer will still try the requested rate.
+                    if (target_fps <= 1 || mode.pixels() < 1920U * 1080U) throw;
+                    session = open_capture(mode, 1);
+                }
+                source_note = mode.nv12 ? "NV12" : "RGB24";
+                if (available.empty()) source_note += " (VDO list unavailable, using compatibility mode)";
+                else if (candidate || (request != "auto" && request != mode.name()))
+                    source_note += " (preferred mode unavailable, using " + mode.name() + ")";
+            }
+            session->capture->request_fps(target_fps);
+            frame = session->capture->take();
+        } catch (const std::exception& error) {
+            const bool interrupted = good_frames > 0;
+            const bool rediscover = good_frames >= 10;
+            close_session();
+            const auto reason = "VDO " + mode.name() + " failed: " + std::string(error.what()).substr(0, 256);
+            syslog(LOG_WARNING, "%s", reason.c_str());
+            if (rediscover) candidate = modes.size();
+            else ++candidate;
+            if (interrupted || candidate >= modes.size()) {
+                source_fault = true;
+                runtime.set_error(reason);
+            }
+            if (candidate >= modes.size()) {
+                // Keep the API available so an operator can change the source.
+                for (int i = 0; running && i < 20; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
+        }
         if (!running) break;
         if (!frame) continue;
+        if (source_fault) { runtime.set_error(""); source_fault = false; }
+        if (!good_frames) runtime.set_running(true);
+        if (good_frames < 10) ++good_frames;
         const auto begin = Clock::now();
         std::unique_lock<std::mutex> inference_lock(inference_mutex);
         const int requested_threads = static_cast<int>(face_lab::effective_cpu_threads(options.at("cpu_threads").get<unsigned>()));
@@ -379,104 +665,60 @@ int run(const facelab::Config& config) {
             configured_threads = requested_threads;
             cpu_threads = std::clamp(cv::getNumThreads(), 1, configured_threads);
         }
-        if (options.at("detector_width").get<int>() != detector_width) {
-            detector_width = options.at("detector_width").get<int>();
-            detector_size = input_size(detector_width);
-            detector->setInputSize(detector_size);
-        }
-        // OpenCV's read-only InputArray API uses a mutable pointer constructor;
-        // cvtColor writes a separate BGR buffer and never modifies this frame.
-        const cv::Mat rgb(static_cast<int>(height), static_cast<int>(width), CV_8UC3,
-                          const_cast<unsigned char*>(frame->pixels.data()));
-        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+        // A single full-resolution source supplies all passes, quality checks,
+        // SFace alignment and stored crops. Never crop from detector tensors.
+        const cv::Mat raw(mode.nv12 ? height * 3 / 2 : height, width,
+                          mode.nv12 ? CV_8UC1 : CV_8UC3, frame->pixels.get());
+        cv::cvtColor(raw, bgr, mode.nv12 ? cv::COLOR_YUV2BGR_NV12 : cv::COLOR_RGB2BGR);
         frame.reset();
         face_lab::PerformanceSample performance;
+        performance.capture_request = request;
+        performance.capture_resolutions = available;
+        performance.capture_note = source_note;
+        if (boxes.unavailable() && options.at("camera_overlay").get<bool>())
+            performance.capture_note += " (camera overlay unavailable)";
+        performance.performance_profile = profile;
         performance.requested_fps = requested_fps;
+        performance.target_fps = session->capture->applied_fps();
+        if (session->capture->refused_rate()) performance.capture_note += " (VDO rejected the frame-rate change)";
         performance.cpu_threads = cpu_threads;
-        performance.detector_width = std::max(detector_size.width, detector_size.height);
-        const auto detector_begin = Clock::now();
-        cv::Mat detections;
-        const bool accelerated = dlpu.detect(bgr, options.at("detection_threshold").get<float>(), config.nms, config.top_k, detections);
-        if (!accelerated && dlpu.cpu_allowed()) {
-            detector->setScoreThreshold(options.at("detection_threshold").get<float>());
-            cv::resize(bgr, detection_image, detector_size, 0, 0, cv::INTER_AREA);
-            detector->detect(detection_image, detections);
-        }
-        if (accelerated) performance.detector_width = face_lab::yunet::kWidth;
-        performance.detector_backend = dlpu.status().detector_backend;
-        performance.detector_ms = std::chrono::duration<double, std::milli>(Clock::now() - detector_begin).count();
-        const auto recognition_begin = Clock::now();
-        std::vector<Observation> observations;
-        if (!detections.empty()) {
-            if (detections.type() != CV_32FC1 || detections.cols != 15)
-                throw std::runtime_error("Unexpected YuNet output shape");
-            // Map boxes and all five landmarks independently with the actual
-            // X/Y resize ratios. SFace alignment uses the original 720p image.
-            // The quantized decoder already returned source-image coordinates.
-            const float sx = accelerated ? 1.0F : static_cast<float>(width) / detector_size.width;
-            const float sy = accelerated ? 1.0F : static_cast<float>(height) / detector_size.height;
-            for (int row = 0; row < detections.rows; ++row) {
-                auto* p = detections.ptr<float>(row);
-                if (!cv::checkRange(detections.row(row), true, nullptr)) continue;
-                p[0] *= sx; p[2] *= sx; p[1] *= sy; p[3] *= sy;
-                for (int point = 4; point < 14; point += 2) { p[point] *= sx; p[point + 1] *= sy; }
-                facelab::NormalizedBox box{};
-                if (p[14] < options.at("detection_threshold").get<float>() ||
-                    !facelab::normalize_box(p[0], p[1], p[2], p[3], width, height, box)) continue;
-                // Prevent unbounded/overflowing rectangle arithmetic from a
-                // malformed model result before constructing OpenCV crop ROIs.
-                if (std::abs(p[0]) > width * 2 || std::abs(p[1]) > height * 2 || p[2] > width * 2 || p[3] > height * 2) continue;
-                observations.push_back(Observation{box, row, false, {}});
-            }
-        }
-        std::stable_sort(observations.begin(), observations.end(), [](const auto& a, const auto& b) {
-            return (a.box.right - a.box.left) * (a.box.bottom - a.box.top) >
-                   (b.box.right - b.box.left) * (b.box.bottom - b.box.top);
-        });
-        if (observations.size() > kMaxVisibleFaces) observations.resize(kMaxVisibleFaces);
-        std::vector<face_lab::FaceSample> samples;
-        std::size_t evaluated = 0;
-        for (const auto& face : observations) {
-            auto sample = face_lab::measure_face(bgr, detections.row(face.row), face.box, options);
-            if (sample.quality_reasons.empty()) {
-                if (!recognizer) sample.quality_reasons.push_back("recognition_disabled");
-                else if (evaluated >= options.at("max_identity_faces").get<std::size_t>()) sample.quality_reasons.push_back("processing_limit");
-                else {
-                    sample.embedding = recognizer->extract(bgr, detections.row(face.row));
-                    if (sample.embedding.empty()) sample.quality_reasons.push_back("alignment_failed");
-                    ++evaluated;
-                }
-            }
-            samples.push_back(std::move(sample));
-        }
+        performance.motion_paused = motion.paused(bgr, options.at("pause_on_motion").get<bool>());
+        auto samples = analyzer.analyze(bgr, options, performance);
         if (!running) break;
-        performance.recognition_ms = std::chrono::duration<double, std::milli>(Clock::now() - recognition_begin).count();
         const auto preview_begin = Clock::now();
-        auto preview = face_lab::jpeg_bytes(bgr, 75);
+        // The synchronized fallback JPEG is independent of native VAPIX live
+        // video. Bound its cost so analytics never encodes a 4K JPEG per frame.
+        const auto size = fitted(width, height, 1280);
+        performance.preview_width = size.width;
+        performance.preview_height = size.height;
+        cv::resize(bgr, preview_image, size, 0, 0, cv::INTER_LINEAR);
+        auto preview = face_lab::jpeg_bytes(preview_image, 75);
         performance.preview_ms = std::chrono::duration<double, std::milli>(Clock::now() - preview_begin).count();
-        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         inference_lock.unlock();
-        performance.total_ms = elapsed;
-        performance.skipped_capture_frames = capture.skipped();
-        const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, elapsed,
+        performance.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        performance.skipped_capture_frames = skipped_prior + session->capture->skipped();
+        const auto visible = runtime.publish_frame(std::move(samples), std::move(preview), width, height, performance.total_ms,
                                                   &performance, &dlpu.status());
-        boxes.draw(visible);
+        if (options.at("camera_overlay").get<bool>()) boxes.draw(visible);
         const auto now = Clock::now();
         performance.total_ms = std::chrono::duration<double, std::milli>(now - begin).count();
-        performance.skipped_capture_frames = capture.skipped();
+        performance.skipped_capture_frames = skipped_prior + session->capture->skipped();
+        if (!performance.motion_paused)
+            control.observe(performance.total_ms, performance.skipped_capture_frames - last_skipped);
+        last_skipped = performance.skipped_capture_frames;
         runtime.record_performance(performance);
         last_frame = now;
-        total_ms += std::chrono::duration<double, std::milli>(now - begin).count();
+        total_ms += performance.total_ms;
         ++processed;
         const double seconds = std::chrono::duration<double>(now - last_report).count();
         if (seconds >= 5) {
-            syslog(LOG_INFO, "detector=%s identity=opencv-cpu %.2f processed_fps, %.1f ms mean frame, threads=%d, detector_width=%d, faces=%zu, identity_checks=%zu, skipped=%llu; details in app GUI",
-                dlpu.status().detector_backend.c_str(), processed / seconds, total_ms / processed, cpu_threads, performance.detector_width, visible.size(), evaluated,
-                static_cast<unsigned long long>(performance.skipped_capture_frames));
+            syslog(LOG_INFO, "detector=%s identity=opencv-cpu %dx%d target=%d %.2f processed_fps, %.1f ms mean frame, threads=%d, detector_width=%d, faces=%zu, skipped=%llu",
+                dlpu.status().detector_backend.c_str(), width, height, performance.target_fps, processed / seconds, total_ms / processed,
+                cpu_threads, performance.detector_width, visible.size(), static_cast<unsigned long long>(performance.skipped_capture_frames));
             processed = 0; total_ms = 0; last_report = now;
         }
     }
-    capture.stop();
+    session.reset();
     runtime.set_running(false);
     api.stop();
     events.stop();

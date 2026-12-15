@@ -35,12 +35,12 @@ constexpr std::size_t kPhotoUploadLimit = 3 * 1024 * 1024;
 constexpr std::size_t kGalleryImportLimit = 64 * 1024 * 1024;
 constexpr std::size_t kResponseLimit = 80 * 1024 * 1024;
 constexpr std::size_t kQueryLimit = 4096;
-constexpr std::array<std::string_view, 7> kGetOperations = {
-    "state", "frame", "capture", "portrait", "reference", "gallery_export", "session"};
-constexpr std::array<std::string_view, 14> kPostOperations = {
+constexpr std::array<std::string_view, 8> kGetOperations = {
+    "state", "frame", "capture", "portrait", "reference", "gallery_export", "session", "history"};
+constexpr std::array<std::string_view, 15> kPostOperations = {
     "enroll", "person_update", "person_delete", "capture_delete", "captures_clear",
     "settings", "events_clear", "integration_test", "gallery_import", "person_upload",
-    "person_reference_primary", "person_reference_delete", "group_save", "group_delete"};
+    "person_reference_primary", "person_reference_delete", "group_save", "group_delete", "capture_review"};
 
 HttpResponse failure(int status, const char* message, const char* code = "http_request_failed") {
     HttpResponse response;
@@ -156,8 +156,7 @@ bool parse_query(const std::string& raw, HttpRequest& request) {
         std::string key, value;
         if (!decode_query_component(part.substr(0, equals), key) ||
             !decode_query_component(part.substr(equals + 1), value)) return false;
-        if ((key != "op" && key != "seq" && key != "id") || value.size() > 1024)
-            return false;
+        if (value.size() > 1024) return false;
         if (!request.query.emplace(std::move(key), std::move(value)).second)
             return false;
         if (end == std::string::npos) break;
@@ -167,6 +166,15 @@ bool parse_query(const std::string& raw, HttpRequest& request) {
     const auto op = request.query.find("op");
     if (op == request.query.end() || op->second.empty()) return false;
     request.op = op->second;
+    static const std::set<std::string> history_keys = {
+        "offset", "limit", "q", "person_id", "group_id", "state", "zone",
+        "min_quality", "min_similarity", "from", "to", "review"};
+    for (const auto& pair : request.query) {
+        const auto& key = pair.first;
+        if (key == "op") continue;
+        if (request.op == "history" ? history_keys.count(key) == 0 : (key != "seq" && key != "id"))
+            return false;
+    }
     return true;
 }
 
