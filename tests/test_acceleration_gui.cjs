@@ -137,3 +137,19 @@ test('all processor status targets are present in the page and obsolete CPU-only
   assert.doesNotMatch(html, /This build runs face models on the CPU/);
   assert.match(html, /Identity comparison uses SFace on the CPU/);
 });
+
+test('4K and adaptive profile values are saved as strings with typed numeric and privacy controls', async () => {
+  const h = harness();
+  h.$('setting-capture_resolution').value = '3840x2160';
+  h.$('setting-performance_profile').value = 'quality';
+  h.$('setting-lighting_mode').value = 'ir';
+  h.$('setting-min_quality_score').value = '77';
+  h.$('setting-analysis_fps').value = '30';
+  h.$('setting-save_captures').checked = true;
+  await h.gui.saveSettings({preventDefault() {}});
+  assert.deepEqual(h.errors, []);
+  assert.deepEqual(h.requests[0].payload, {
+    capture_resolution: '3840x2160', performance_profile: 'quality', lighting_mode: 'ir',
+    min_quality_score: 77, analysis_fps: 30, save_captures: true,
+  });
+});

@@ -53,6 +53,10 @@ int main() {
                 "A margin smaller than the configured threshold must be rejected");
         require(!select_identity({{"Itamar", 0.8F}, {"Other", 0.8F}}, 0.5F, 0.05F).known,
                 "A tied pair of identities must remain Unknown");
+        const auto tie = select_identity({{"Itamar", .8F}, {"Other", .8F}}, .5F, 0);
+        require(tie.ambiguous && !tie.known, "Disabling extra margin must not allow a tie to identify someone");
+        require(!select_identity({{"Itamar", .3F}, {"Other", .3F}}, .5F, 0).ambiguous,
+                "Subthreshold ties are unknown, not ambiguous");
         require(!select_identity({{"Itamar", 0.8F}}, nan, 0.05F).known,
                 "An invalid threshold must fail closed");
         require(!select_identity({{"Unknown", 0.8F}}, 0.5F, 0.05F).known,

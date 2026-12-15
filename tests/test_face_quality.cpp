@@ -3,6 +3,7 @@
 #include "photo_enrollment.hpp"
 #include "jpeg_bounds.hpp"
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -29,6 +30,35 @@ int main() {
         check(sharp.blur > 35 && !sharp.thumbnail.empty() && sharp.thumbnail.size() <= 32768, "Bounded clear thumbnail");
         const auto decoded = cv::imdecode(std::vector<unsigned char>(sharp.thumbnail.begin(), sharp.thumbnail.end()), cv::IMREAD_COLOR);
         check(!decoded.empty() && decoded.cols <= 320 && decoded.rows <= 320, "Stored thumbnail must decode");
+        auto v4 = settings;
+        v4.update({{"crop_max_edge",1280},{"crop_jpeg_quality",90},{"lighting_mode","auto"},{"min_quality_score",0}});
+        cv::Mat sensor(2160,3840,CV_8UC3,cv::Scalar(0,0,0));
+        cv::Mat detail = sensor(cv::Rect(2400,520,1280,1280));
+        cv::resize(clear, detail, detail.size(), 0, 0, cv::INTER_NEAREST);
+        cv::Mat high = row.clone();
+        for (int i = 0; i < 14; ++i)
+            high.at<float>(0,i) = row.at<float>(0,i) * 4 + ((i == 2 || i == 3) ? 0 : (i % 2 ? 520 : 2400));
+        facelab::NormalizedBox high_box{};
+        check(facelab::normalize_box(2600,680,800,960,3840,2160,high_box), "4K box");
+        const auto full = face_lab::measure_face(sensor, high, high_box, v4);
+        check(full.quality_reasons.empty() && full.crop_width == 800 && full.crop_height == 960 &&
+            full.thumbnail.size() <= 256 * 1024, "4K uses the original crop, even beyond the detector canvas");
+        const auto high_jpeg = cv::imdecode(std::vector<unsigned char>(full.thumbnail.begin(), full.thumbnail.end()), cv::IMREAD_COLOR);
+        check(high_jpeg.cols == 800 && high_jpeg.rows == 960 && cv::mean(high_jpeg)[0] > 50, "4K crop origin and encoded dimensions");
+        check(full.quality_score > 0 && full.quality_score <= 100 && full.contrast > 0 && full.brightness > 0,
+            "Quality score and lighting diagnostics");
+        check(face_lab::measure_face(sensor, high, high_box, v4, false).thumbnail.empty(), "No JPEG in no-save mode");
+        v4["crop_max_edge"] = 480;
+        const auto limited = face_lab::measure_face(sensor, high, high_box, v4);
+        check(limited.crop_width == 400 && limited.crop_height == 480, "Crop limit preserves the aspect ratio");
+        const auto small = face_lab::measure_face(clear, row, box, v4);
+        check(small.crop_width == 200 && small.crop_height == 240, "Small faces must never be enlarged");
+        v4["min_quality_score"] = 100;
+        check(reason(face_lab::measure_face(clear, row, box, v4), "low_quality_score"), "Quality floor");
+        const cv::Mat dark(320,320,CV_8UC3,cv::Scalar(2,2,2));
+        check(reason(face_lab::measure_face(dark, row, box, v4), "underexposed"), "Reject near-black faces");
+        const cv::Mat saturated(320,320,CV_8UC3,cv::Scalar(250,250,250));
+        check(reason(face_lab::measure_face(saturated, row, box, v4), "overexposed"), "Reject blown highlights");
         const cv::Mat blurred(320,320,CV_8UC3,cv::Scalar(128,128,128));
         const auto soft = face_lab::measure_face(blurred,row,box,settings);
         check(reason(soft,"image_blurred") && soft.thumbnail.empty(), "Blurred crops must not be encoded");

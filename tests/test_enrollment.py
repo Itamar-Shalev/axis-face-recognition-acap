@@ -35,6 +35,23 @@ class EnrollmentTests(unittest.TestCase):
         data["groups"] = [{"id": group_id, "name": "Employees"}]
         return data
 
+    def test_v4_metadata_and_limits(self):
+        data = self.profile_gallery()
+        data["groups"][0]["color"] = "#4a9b20"
+        person = data["people"][0]
+        person.update(enabled=False, notes="מבחן", valid_from="2024-02-29", valid_until="2026-12-30")
+        self.assertEqual(enroll.validate_gallery(data), data)
+        for key, invalid in (("enabled", 0), ("notes", "A" * 1025), ("valid_from", "2025-02-29"),
+                             ("valid_until", "2024-02-28"), ("valid_until", None)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                enroll.validate_gallery({**data, "people": [{**person, key: invalid}]})
+        large = sample_gallery()
+        large["people"] = [{"name": str(i), "templates": [[1., 0., 0.]] * 2} for i in range(1000)]
+        enroll.validate_gallery(large)
+        large["people"][0]["templates"].append([1., 0., 0.])
+        with self.assertRaises(ValueError):
+            enroll.validate_gallery(large)
+
     def test_cli_append_preserves_gui_profiles_and_groups(self):
         data = self.profile_gallery()
         before = copy.deepcopy(data)

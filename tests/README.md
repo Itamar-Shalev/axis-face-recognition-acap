@@ -12,8 +12,10 @@ dependencies and runs these commands.
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-node --check app/html/app.js
+for script in app/html/*.js; do node --check "$script" || exit 1; done
 node --test tests/test_*.cjs
+g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_edge_pipeline.cpp -o /tmp/test_edge_pipeline && /tmp/test_edge_pipeline
+g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_v4_settings.cpp -o /tmp/test_v4_settings && /tmp/test_v4_settings
 g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_photo_input.cpp -o /tmp/test_photo_input
 g++ -std=c++17 -Wall -Wextra -Werror -Iapp tests/test_capture_policy.cpp -o /tmp/test_capture_policy
 g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Iapp app/lab_runtime.cpp tests/event_dispatch_stub.cpp tests/test_capture_runtime.cpp -o /tmp/test_capture_runtime
