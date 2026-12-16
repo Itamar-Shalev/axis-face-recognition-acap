@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -16,11 +17,18 @@ struct CaptureQualityLimits {
     double face_pixels = 100;
     double eye_distance = 32;
     double sharpness = 60;
+    double focus = 55;
 };
 
 struct CaptureMeasurements {
     double detection = 0, width = 0, height = 0, eyes = 0, sharpness = 0;
+    double focus = 0;
 };
+
+inline bool capture_focus_passes(double focus, double minimum) {
+    return std::isfinite(focus) && focus >= 0 && focus <= 100 &&
+           std::isfinite(minimum) && minimum >= 0 && minimum <= 100 && focus >= minimum;
+}
 
 // These are image-quality gates, not calibrated identity probabilities. Live
 // detection and recognition can continue for faces that are not worth saving.
@@ -29,7 +37,8 @@ inline bool capture_quality_passes(const CaptureMeasurements& m, const CaptureQu
         std::isfinite(m.width) && std::isfinite(m.height) &&
         std::min(m.width, m.height) >= limits.face_pixels &&
         std::isfinite(m.eyes) && m.eyes >= limits.eye_distance &&
-        std::isfinite(m.sharpness) && m.sharpness >= limits.sharpness;
+        std::isfinite(m.sharpness) && m.sharpness >= limits.sharpness &&
+        capture_focus_passes(m.focus, limits.focus);
 }
 
 inline double capture_quality_rank(const CaptureMeasurements& m) {
@@ -38,6 +47,15 @@ inline double capture_quality_rank(const CaptureMeasurements& m) {
     return .45 * std::clamp(m.sharpness / 200., 0., 1.) +
         .25 * std::clamp(std::min(m.width, m.height) / 200., 0., 1.) +
         .15 * std::clamp(m.eyes / 64., 0., 1.) + .15 * std::clamp(m.detection, 0., 1.);
+}
+
+// Keep the historical quality score and identity thresholds comparable across
+// upgrades. Prefer resolved detail over a slightly larger box or noisy edges.
+inline double capture_selection_rank(const CaptureMeasurements& m, double quality_score) {
+    if (!capture_focus_passes(m.focus, 0) || !std::isfinite(quality_score) ||
+        quality_score < 0 || quality_score > 100)
+        return std::numeric_limits<double>::quiet_NaN();
+    return (.70 * m.focus + .30 * quality_score) / 100.;
 }
 
 class CaptureWindow {

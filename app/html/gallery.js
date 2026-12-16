@@ -50,11 +50,13 @@
   }
   function historyCsv(rows) {
     const fields = ['id', 'timestamp', 'state', 'name', 'person_id', 'group_ids', 'zone', 'review',
-      'detection_score', 'similarity', 'quality_score', 'face_width', 'sharpness'];
+      'detection_score', 'similarity', 'quality_score', 'face_width', 'sharpness', 'focus', 'crop_width', 'crop_height'];
     const lines = [fields.join(',')];
     for (const item of rows) {
       const flat = {...item, group_ids: (item.group_ids || []).join(' '), quality_score: item.quality?.score,
-        face_width: item.quality?.face_width, sharpness: item.quality?.blur};
+        face_width: item.quality?.face_width, sharpness: item.quality?.blur,
+        focus: Number.isFinite(item.quality?.focus) && item.quality.focus >= 0 ? item.quality.focus : '',
+        crop_width: item.quality?.crop_width, crop_height: item.quality?.crop_height};
       lines.push(fields.map((field) => csvCell(flat[field])).join(','));
     }
     return new Blob(['\ufeff' + lines.join('\r\n')], {type: 'text/csv;charset=utf-8'});
@@ -513,7 +515,7 @@
             const payload = {gallery, mode: mode.value};
             // A stale GUI pointed at v0.3 must never submit a preview.
             // That endpoint ignored dry_run and would replace the gallery.
-            if ((await api('state')).version !== '0.4.0') {
+            if ((await api('state')).version !== '0.4.1') {
               throw new Error('This application and the camera version differ. Refresh before restoring.');
             }
             const preview = await api('gallery_import', {...payload, dry_run: true});

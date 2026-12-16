@@ -67,6 +67,7 @@ public:
         if (profile != profile_ || ceiling_ != cap) {
             profile_ = profile;
             ceiling_ = cap;
+            recovering_ = false;
             target_ = profile == "custom" ? cap : std::min(cap, profile == "performance" ? 10 : 5);
             reset_window();
         }
@@ -76,23 +77,35 @@ public:
         if (profile_ == "custom" || !std::isfinite(processing_ms) || processing_ms <= 0) return;
         total_ms_ += std::min(5000.0, processing_ms);
         drops_ += drops;
-        if (++frames_ < std::clamp(target_ * 2, 4, 30)) return;
+        // A burst of expensive faces must not leave an otherwise idle camera
+        // at a low rate for tens of seconds. In balanced/performance modes
+        // re-evaluate roughly once per second, with at least two samples.
+        const bool fast = profile_ == "balanced" || profile_ == "performance";
+        if (++frames_ < (fast ? std::max(2, target_) : std::clamp(target_ * 2, 4, 30))) return;
         const double duty = profile_ == "eco" ? .55 : profile_ == "performance" ? .96 :
                             profile_ == "quality" ? .82 : .75;
         const auto rate = std::floor(duty * 1000 * frames_ / std::max(1., total_ms_));
         const auto budget = std::clamp(static_cast<int>(rate), 1, ceiling_);
-        if (drops_ * 10 > static_cast<unsigned>(frames_))
-            target_ = std::max(1, std::min(budget, target_ - 1));
-        else if (budget < target_)
-            target_ = budget;
-        else if (!drops_)
-            target_ = std::min(budget, target_ + (profile_ == "performance" ? 3 : 1));
+        const bool overloaded = drops_ > static_cast<unsigned>(frames_) / 10;
+        if (overloaded || budget < target_) {
+            target_ = overloaded ? std::max(1, std::min(budget, target_ - 1)) : budget;
+            recovering_ = fast;
+        } else if (!drops_) {
+            // Require a clean window after backoff. Then approach the budget
+            // in bounded steps, slowing near the measured sustainable rate.
+            if (!recovering_ && budget > target_) {
+                const int step = profile_ == "performance" ? 5 : fast ? 3 : 1;
+                target_ += std::min(step, (budget - target_ + 1) / 2);
+            }
+            recovering_ = false;
+        }
         reset_window();
     }
 private:
     void reset_window() { total_ms_ = 0; drops_ = 0; frames_ = 0; }
     std::string profile_;
     int ceiling_ = 0, target_ = 1, frames_ = 0;
+    bool recovering_ = false;
     double total_ms_ = 0;
     std::uint64_t drops_ = 0;
 };
@@ -136,6 +149,56 @@ inline Region tile(int width, int height, unsigned index) {
 }
 
 using FaceRow = std::array<float, 15>;
+
+// The 640 x 360 detector resize of UHD uses the centre 2 x 2 pixels of
+// every 6 x 6 block. Only that geometry is valid for the sparse path.
+// Tiling, motion, an active preview or CPU detection need the general image.
+inline bool sparse_source(Mode mode, bool dlpu_active, bool tiles, bool motion, bool preview) {
+    return mode == Mode{3840,2160,true} && dlpu_active && !tiles && !motion && !preview;
+}
+
+// Return a chroma-aligned source window containing both the face JPEG and
+// the complete SFace alignment. Minimise work without changing either scale.
+// The 112 x 112 aligned image extends well beyond YuNet's face rectangle.
+// Bound its source footprint using the inverse least-squares similarity scale
+// for OpenCV's five target landmarks. Every output corner is <92 pixels from
+// their centroid. Add a margin for rounding and bilinear neighbours. Unusual
+// or degenerate landmark arrangements fall back to full-frame conversion.
+inline Region face_window(const FaceRow& p, int width, int height) {
+    constexpr double target[5][2] = {
+        {38.2946,51.6963}, {73.5318,51.5014}, {56.0252,71.7366},
+        {41.5493,92.3655}, {70.7299,92.2041}
+    };
+    const Region full{0, 0, width, height};
+    double cx = 0, cy = 0;
+    for (int i = 4; i < 14; i += 2) {
+        if (!(p[i] >= 0 && p[i] < width && p[i+1] >= 0 && p[i+1] < height)) return full;
+        cx += p[i]; cy += p[i+1];
+    }
+    cx /= 5; cy /= 5;
+    double spread = 0, dot = 0, cross = 0;
+    for (int j = 0; j < 5; ++j) {
+        const double x = p[4+j*2] - cx, y = p[5+j*2] - cy;
+        spread += x*x + y*y;
+        dot += x*target[j][0] + y*target[j][1];
+        cross += x*target[j][1] - y*target[j][0];
+    }
+    const double norm = std::hypot(dot, cross);
+    if (norm < 1 || !std::isfinite(norm) || !(p[2] > 0 && p[3] > 0) ||
+        !std::isfinite(p[0]) || !std::isfinite(p[1])) return full;
+    const double radius = 96.0 * spread / norm + 4;
+    const auto lower = [](double value, int end) {
+        return static_cast<int>(std::clamp(value, 0., double(end))) & ~1;
+    };
+    const auto upper = [](double value, int end) {
+        return (static_cast<int>(std::ceil(std::clamp(value, 0., double(end)))) + 1) & ~1;
+    };
+    const int left = lower(std::min(cx-radius, double(p[0])-2), width);
+    const int top = lower(std::min(cy-radius, double(p[1])-2), height);
+    const int right = upper(std::max(cx+radius, double(p[0])+p[2]+2), width);
+    const int bottom = upper(std::max(cy+radius, double(p[1])+p[3]+2), height);
+    return {left, top, right-left, bottom-top};
+}
 
 // Both YuNet paths enter here: the DLPU decoder already returns region pixels,
 // while CPU YuNet returns coordinates in its downscaled input. Translate all

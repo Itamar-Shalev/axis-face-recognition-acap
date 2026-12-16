@@ -173,6 +173,39 @@ class CalibrationTests(unittest.TestCase):
                       {"status": {"running": True, "frame_seq": 2, "frame_age_seconds": 8}}):
             self.assertIsNone(collection.frame_sequence(value))
 
+    def test_on_demand_sequence_is_bounded_and_fresh(self):
+        state = {"status": {"running": True, "frame_seq": 81, "frame_age_seconds": 0, "preview": None}}
+        self.assertEqual(collection.frame_sequence(state), 81)
+        for seq, age, valid in [(80, .1, True), (82, 0, False), (True, 0, False),
+                                (78, 3, False), (78, -1, False), (75, float("nan"), False)]:
+            state["status"]["preview"] = {"frame_seq": seq, "frame_age_seconds": age}
+            self.assertEqual(collection.frame_sequence(state), seq if valid else None)
+        for bad in (0, False, "", [], {}):
+            state["status"]["preview"] = bad
+            self.assertIsNone(collection.frame_sequence(state))
+
+    def test_cold_encoder_retries_before_long_interval(self):
+        class LeasedCamera(FakeCamera):
+            def state(self):
+                state = super().state()
+                state["status"]["preview"] = ({"frame_seq": self.sequence - 1, "frame_age_seconds": .1}
+                                               if self.sequence % 2 == 0 else None)
+                return state
+
+            def frame(self, sequence):
+                if self.sequence % 2:
+                    raise collection.CameraError("frame_expired", "warming", retryable=True)
+                return jpeg(sequence)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = collection.prepare_output(Path(temporary) / "scenes")
+            clock = FakeClock()
+            report = collection.collect(LeasedCamera(), output, count=100, sleep=clock.sleep, clock=clock.now,
+                                        interval=10, max_seconds=1100, progress=lambda _: None)
+            self.assertEqual(report["expired_frames_skipped"], 100)
+            self.assertEqual(report["saved_count"], 100)
+            self.assertEqual(clock.now(), 1015)
+
     def test_collection_deduplicates_and_writes_only_private_images_and_aggregate_report(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = collection.prepare_output(Path(temporary) / "scenes")

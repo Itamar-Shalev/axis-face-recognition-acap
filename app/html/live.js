@@ -105,7 +105,7 @@
     for (const value of [0, 60, 50, 30, 25, 15, 10, 5, 1]) fps.add(new Option(value ? String(value) : t('Max', 'מקסימום'), String(value)));
     fps.value = '25';
     const fpsLabel = element('label');
-    fpsLabel.append(element('span', '', 'FPS'), fps);
+    fpsLabel.append(element('span', '', t('Video FPS', 'קצב וידאו')), fps);
     $('preview-reconnect').before(fpsLabel);
     const source = element('span', 'lab-source');
     $('preview-detail').after(source);
@@ -359,12 +359,17 @@
       progress.textContent = t('Reading an analyzed frame…', 'קבלת תמונה מנותחת…');
       try {
         let status = state.snapshot.status;
-        for (let attempt = 0; attempt < 2; attempt++) {
+        // The first request may only start the on-demand JPEG encoder.
+        for (let attempt = 0; attempt < 8; attempt++) {
           if (!status?.running || !status.frame_seq || controller.signal.aborted) break;
-          const response = await fetch(apiUrl('frame', {seq: status.frame_seq}), {
+          const preview = status.preview;
+          const seq = preview?.frame_seq && preview.frame_age_seconds < 5 ? preview.frame_seq : status.frame_seq;
+          const response = await fetch(apiUrl('frame', {seq}), {
             credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal
           });
-          if (response.status === 404 && attempt === 0) {
+          if ([404, 202, 204].includes(response.status) && attempt < 7) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(750, 200 * (attempt + 1))));
+            if (controller.signal.aborted || !dialog.open || privateMode()) return;
             const latest = await fetch(apiUrl('state'), {
               credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal
             });
@@ -378,7 +383,7 @@
           url = URL.createObjectURL(blob); background.src = url; await background.decode();
           if (frameRequest !== controller || !dialog.open || privateMode()) return;
           media.hidden = false;
-          progress.textContent = t('Frozen analysis frame ', 'תמונת ניתוח קפואה ') + '#' + status.frame_seq;
+          progress.textContent = t('Frozen analysis frame ', 'תמונת ניתוח קפואה ') + '#' + seq;
           return;
         }
         throw new Error('Frame unavailable');

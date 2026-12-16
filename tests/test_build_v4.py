@@ -1,4 +1,4 @@
-"""Build input pins and complete browser bundle for 0.4.0."""
+"""Build input pins and complete browser bundle for 0.4.1."""
 import hashlib
 from html.parser import HTMLParser
 import io

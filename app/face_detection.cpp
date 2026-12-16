@@ -25,6 +25,7 @@
 #include <vdo-types.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -51,6 +52,10 @@ constexpr std::size_t kMaxVisibleFaces = 32;
 volatile sig_atomic_t running = 1;
 volatile sig_atomic_t reload_gallery = 0;
 using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point begin) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+}
 
 void signal_handler(int signal) {
     if (signal == SIGHUP) reload_gallery = 1;
@@ -109,8 +114,36 @@ private:
     VdoBuffer* buffer_;
 };
 
+// A capture session has one fixed format. Recycle its image buffers only
+// after their last owner (consumer or superseded pending frame) lets go.
+// There can be at most one producer, one pending frame and one consumer.
+class PixelPool {
+public:
+    using Pixels = std::unique_ptr<unsigned char[]>;
+    explicit PixelPool(std::size_t bytes) : bytes_(bytes) {}
+    Pixels acquire() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (count_) return std::move(free_[--count_]);
+        return Pixels(new unsigned char[bytes_]);
+    }
+    void recycle(Pixels owned) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (owned && count_ < free_.size()) free_[count_++] = std::move(owned);
+    }
+private:
+    std::mutex mutex_;
+    const std::size_t bytes_;
+    std::array<Pixels, 3> free_;
+    std::size_t count_ = 0;
+};
+
 struct CameraFrame {
-    std::unique_ptr<unsigned char[]> pixels;
+    explicit CameraFrame(const std::shared_ptr<PixelPool>& owner)
+        : pool(owner), pixels(pool->acquire()) {}
+    ~CameraFrame() { pool->recycle(std::move(pixels)); }
+    std::shared_ptr<PixelPool> pool;
+    PixelPool::Pixels pixels;
+    double copy_ms = 0;
 };
 
 // The worker alone accesses VDO after start. It returns each VDO buffer as soon
@@ -147,6 +180,7 @@ private:
             auto last_frame = Clock::now();
             const std::size_t row_bytes = mode_.width * (mode_.nv12 ? 1u : 3u);
             const std::size_t rows = mode_.height + (mode_.nv12 ? mode_.height / 2u : 0u);
+            const auto pool = std::make_shared<PixelPool>(row_bytes * rows);
             const std::size_t required = (rows - 1u) * pitch_ + row_bytes;
             while (!stopping_.load()) {
                 const int requested = requested_fps_.load();
@@ -181,13 +215,12 @@ private:
                 if (!pixels || !vdo_buffer_is_contiguous(frame.get()) ||
                     vdo_buffer_get_capacity(frame.get()) < required || !metadata || vdo_frame_get_size(metadata) < required)
                     throw std::runtime_error("Incomplete or non-contiguous camera frame");
-                auto copy = std::make_unique<CameraFrame>();
-                // Avoid zero-initialising an extra 12-25 MB on each frame. All
-                // bytes are written before passing ownership to inference.
-                copy->pixels.reset(new unsigned char[row_bytes * rows]);
+                const auto copy_start = Clock::now();
+                auto copy = std::make_unique<CameraFrame>(pool);
                 if (pitch_ == row_bytes) std::memcpy(copy->pixels.get(), pixels, rows * row_bytes);
                 else for (std::size_t row = 0; row < rows; ++row)
                     std::memcpy(copy->pixels.get() + row * row_bytes, pixels + row * pitch_, row_bytes);
+                copy->copy_ms = elapsed_ms(copy_start);
                 if (!frame.release()) throw std::runtime_error("Failed returning VDO frame");
                 last_frame = Clock::now();
                 if (!latest_.publish(std::move(copy))) break;
@@ -267,6 +300,7 @@ public:
         catch (const std::exception& error) { failed(error); }
     }
     void draw(const std::vector<face_lab::VisibleFace>& visible) {
+        if (visible.empty()) { clear(); return; }
         if (!boxes_ && Clock::now() < retry_) return;
         try {
             if (!boxes_) boxes_ = std::make_unique<Boxes>();
@@ -359,7 +393,7 @@ std::unique_ptr<CaptureSession> open_capture(edge::Mode mode, int fps) {
         throw std::runtime_error("Cannot start VDO stream: " + error.message());
     session->stream = std::move(stream);
     session->capture = std::make_unique<CaptureProducer>(session->stream.get(), fd, mode, pitch, fps);
-    syslog(LOG_INFO, "Face Recognition Lab 0.4.0: VDO %s %ux%u pitch=%u target=%d fps",
+    syslog(LOG_INFO, "Face Recognition Lab 0.4.1: VDO %s %ux%u pitch=%u target=%d fps",
            mode.nv12 ? "NV12" : "RGB", width, height, pitch, fps);
     return session;
 }
@@ -405,19 +439,37 @@ public:
              face_lab::DlpuDetector& dlpu, facelab::FaceGallery* recognizer)
         : config_(config), detector_(detector), dlpu_(dlpu), recognizer_(recognizer) {}
 
-    std::vector<face_lab::FaceSample> analyze(const cv::Mat& bgr, const face_lab::Json& options,
-                                              face_lab::PerformanceSample& performance) {
+    std::vector<face_lab::FaceSample> analyze(cv::Mat& bgr, const face_lab::Json& options,
+                                              face_lab::PerformanceSample& performance,
+                                              const cv::Mat& sparse_raw = {}) {
         std::vector<Observation> observations;
+        const double initial_source_ms = performance.source_ms;
         const auto detector_begin = Clock::now();
         const auto threshold = options.at("detection_threshold").get<float>();
         const auto cpu_width = options.at("detector_width").get<int>();
         const auto detect = [&](const edge::Region& region) {
-            const cv::Mat source = bgr(cv::Rect(region.x, region.y, region.width, region.height));
+            cv::Mat source;
+            if (performance.sparse_nv12) {
+                const auto prepare = Clock::now();
+                source = uhd_.detector_input(sparse_raw);
+                performance.source_ms += elapsed_ms(prepare);
+            } else {
+                source = bgr(cv::Rect(region.x, region.y, region.width, region.height));
+            }
             cv::Size input = source.size();
             cv::Mat rows;
             if (dlpu_.detect(source, threshold, config_.nms, config_.top_k, rows))
                 performance.detector_width = face_lab::yunet::kWidth;
             else if (dlpu_.cpu_allowed()) {
+                if (performance.sparse_nv12) {
+                    // Failure in Auto must retry this same frame on CPU using
+                    // the full image and the CPU's original area interpolation.
+                    const auto prepare = Clock::now();
+                    cv::cvtColor(sparse_raw, bgr, cv::COLOR_YUV2BGR_NV12);
+                    performance.source_ms += elapsed_ms(prepare);
+                    source = bgr;
+                    performance.sparse_nv12 = false;
+                }
                 input = fitted(source.cols, source.rows, cpu_width);
                 detector_->setInputSize(input);
                 detector_->setScoreThreshold(threshold);
@@ -465,14 +517,33 @@ public:
         std::stable_sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) {
             return edge::area(a.box) > edge::area(b.box);
         });
+        // Report source preparation separately even when it happens lazily.
+        performance.detector_ms = std::max(0., elapsed_ms(detector_begin) -
+            (performance.source_ms - initial_source_ms));
+        if (performance.sparse_nv12 && !kept.empty()) {
+            // Build a single chroma-aligned union after zones and NMS. Only
+            // the qualified source windows are read by measurement and SFace.
+            // A full-image consumer such as preview never uses the sparse path.
+            const auto prepare = Clock::now();
+            cv::Rect window;
+            for (const auto& face : kept) {
+                const auto box = edge::face_window(face.row, bgr.cols, bgr.rows);
+                window |= cv::Rect(box.x, box.y, box.width, box.height);
+            }
+            face_lab::UhdNv12::convert_window(sparse_raw, window, bgr);
+            performance.source_ms += elapsed_ms(prepare);
+        }
         const auto recognition_begin = Clock::now();
-        performance.detector_ms = std::chrono::duration<double, std::milli>(recognition_begin - detector_begin).count();
         std::vector<face_lab::FaceSample> samples;
+        samples.reserve(kept.size());
         const auto limit = options.at("max_identity_faces").get<std::size_t>();
         std::size_t evaluated = 0;
         for (auto& face : kept) {
             const cv::Mat row(1, 15, CV_32FC1, face.row.data());
-            auto sample = face_lab::measure_face(bgr, row, face.box, options, recognizer_ && evaluated < limit && options.at("save_captures").get<bool>());
+            // bgr owns the pixels and is untouched through publish_frame,
+            // so encode only if this observation becomes a capture candidate.
+            const bool capture = recognizer_ && evaluated < limit && options.at("save_captures").get<bool>();
+            auto sample = face_lab::measure_face(bgr, row, face.box, options, capture, true);
             sample.zone = face.zone.name;
             if (sample.quality_reasons.empty()) {
                 if (!recognizer_) sample.quality_reasons.push_back("recognition_disabled");
@@ -494,6 +565,7 @@ private:
     face_lab::DlpuDetector& dlpu_;
     facelab::FaceGallery* recognizer_;
     cv::Mat cpu_input_;
+    face_lab::UhdNv12 uhd_;
     unsigned tile_index_ = 0;
 };
 
@@ -669,9 +741,22 @@ int run(const facelab::Config& config) {
         // SFace alignment and stored crops. Never crop from detector tensors.
         const cv::Mat raw(mode.nv12 ? height * 3 / 2 : height, width,
                           mode.nv12 ? CV_8UC1 : CV_8UC3, frame->pixels.get());
-        cv::cvtColor(raw, bgr, mode.nv12 ? cv::COLOR_YUV2BGR_NV12 : cv::COLOR_RGB2BGR);
-        frame.reset();
+        const bool preview_needed = runtime.preview_requested();
+        const bool guard_enabled = options.at("pause_on_motion").get<bool>();
         face_lab::PerformanceSample performance;
+        performance.capture_copy_ms = frame->copy_ms;
+        performance.sparse_nv12 = edge::sparse_source(mode, dlpu.status().active(),
+            options.at("tiling").get<bool>() || profile == "quality", guard_enabled, preview_needed);
+        const auto source_begin = Clock::now();
+        if (performance.sparse_nv12) {
+            // Keep the original NV12 frame alive until quality and identity
+            // extraction complete. Only allocate the reusable canvas here.
+            bgr.create(height, width, CV_8UC3);
+        } else {
+            cv::cvtColor(raw, bgr, mode.nv12 ? cv::COLOR_YUV2BGR_NV12 : cv::COLOR_RGB2BGR);
+            frame.reset();
+        }
+        performance.source_ms = elapsed_ms(source_begin);
         performance.capture_request = request;
         performance.capture_resolutions = available;
         performance.capture_note = source_note;
@@ -682,18 +767,23 @@ int run(const facelab::Config& config) {
         performance.target_fps = session->capture->applied_fps();
         if (session->capture->refused_rate()) performance.capture_note += " (VDO rejected the frame-rate change)";
         performance.cpu_threads = cpu_threads;
-        performance.motion_paused = motion.paused(bgr, options.at("pause_on_motion").get<bool>());
-        auto samples = analyzer.analyze(bgr, options, performance);
+        performance.motion_paused = motion.paused(bgr, guard_enabled);
+        auto samples = analyzer.analyze(bgr, options, performance, performance.sparse_nv12 ? raw : cv::Mat{});
+        frame.reset();
         if (!running) break;
-        const auto preview_begin = Clock::now();
-        // The synchronized fallback JPEG is independent of native VAPIX live
-        // video. Bound its cost so analytics never encodes a 4K JPEG per frame.
-        const auto size = fitted(width, height, 1280);
-        performance.preview_width = size.width;
-        performance.preview_height = size.height;
-        cv::resize(bgr, preview_image, size, 0, 0, cv::INTER_LINEAR);
-        auto preview = face_lab::jpeg_bytes(preview_image, 75);
-        performance.preview_ms = std::chrono::duration<double, std::milli>(Clock::now() - preview_begin).count();
+        // The native H.264 player does not consume the synchronized JPEG.
+        // A separate on-demand frame with matching boxes serves that viewer.
+        std::string preview;
+        if (preview_needed) {
+            const auto preview_begin = Clock::now();
+            const auto size = fitted(width, height, 1280);
+            cv::resize(bgr, preview_image, size, 0, 0, cv::INTER_LINEAR);
+            preview = face_lab::jpeg_bytes(preview_image, 75);
+            performance.preview_width = size.width;
+            performance.preview_height = size.height;
+            performance.preview_encoded = true;
+            performance.preview_ms = elapsed_ms(preview_begin);
+        }
         inference_lock.unlock();
         performance.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         performance.skipped_capture_frames = skipped_prior + session->capture->skipped();

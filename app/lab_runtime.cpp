@@ -527,7 +527,17 @@ public:
         CaptureWindow capture_window;
         std::optional<PendingCapture> best_capture;
     };
-    struct Frame { std::uint64_t seq; std::string jpeg; };
+    struct Frame {
+        std::uint64_t seq;
+        std::string jpeg, timestamp;
+        Clock::time_point at;
+        Json faces;
+    };
+    static constexpr auto preview_lease = std::chrono::seconds(3);
+    static constexpr auto preview_interval = std::chrono::milliseconds(125);
+    void expire_previews(Clock::time_point now) {
+        while (!frames.empty() && now - frames.front().at >= preview_lease) frames.pop_front();
+    }
     struct PersonVectors {
         std::string id, name, valid_from, valid_until;
         bool enabled;
@@ -618,7 +628,15 @@ public:
             } catch (const std::exception&) { remove_file(entry.path()); }
         }
         std::sort(captures.begin(), captures.end(), [](const Capture& a, const Capture& b) {
-            return a.metadata.at("created_ms").get<std::int64_t>() < b.metadata.at("created_ms").get<std::int64_t>();
+            const auto lhs = a.metadata.at("created_ms").get<std::int64_t>();
+            const auto rhs = b.metadata.at("created_ms").get<std::int64_t>();
+            if (lhs != rhs) return lhs < rhs;
+            // Simultaneous captures share a timestamp. new_id appends the
+            // zero-padded monotonic counter after the randomized prefix.
+            const auto& x = a.metadata.at("id").get_ref<const std::string&>();
+            const auto& y = b.metadata.at("id").get_ref<const std::string&>();
+            const auto order = x.compare(17, 16, y, 17, 16);
+            return order == 0 ? x < y : order < 0;
         });
         for (const auto& entry : fs::directory_iterator(root / "captures")) {
             if (entry.is_regular_file() && !retained.count(entry.path().stem().string())) remove_file(entry.path());
@@ -633,7 +651,11 @@ public:
         captures.erase(it);
         capture_duplicates.forget(id);
         for (auto& track : tracks) if (track.capture_id == id) track.capture_id.clear();
-        for (auto& face : faces) if (face.value("capture_id", "") == id) face["capture_id"] = "";
+        const auto clear_id = [&](Json& list) {
+            for (auto& face : list) if (face.value("capture_id", "") == id) face["capture_id"] = "";
+        };
+        clear_id(faces);
+        for (auto& frame : frames) clear_id(frame.faces);
     }
     void prune(std::uint64_t incoming = 0) {
         const auto oldest = now_ms() - config.at("retention_days").get<std::int64_t>() * 86400000LL;
@@ -765,18 +787,28 @@ public:
         Json recent_events = Json::array();
         for (auto it = event_history.rbegin(); it != event_history.rend() && recent_events.size() < 100; ++it) recent_events.push_back(*it);
         const auto integrations = events.snapshot();
-        const auto age = std::chrono::duration<double>(Clock::now() - last_frame_time).count();
-        return {{"ok", true}, {"version", "0.4.0"}, {"camera", {{"width", width}, {"height", height},
+        const auto now = Clock::now();
+        const auto age = std::chrono::duration<double>(now - last_frame_time).count();
+        expire_previews(now);
+        Json preview = nullptr;
+        if (running && !faulted && !frames.empty()) {
+            const auto& f = frames.back();
+            preview = {{"frame_seq", f.seq}, {"frame_at", f.timestamp}, {"faces", f.faces},
+                       {"frame_age_seconds", std::chrono::duration<double>(now - f.at).count()}};
+        }
+        return {{"ok", true}, {"version", "0.4.1"}, {"camera", {{"width", width}, {"height", height},
                 {"backend", acceleration.active() ? "DLPU + CPU" : acceleration.detector_backend == "none" ? "Waiting" : "CPU"},
                 {"cpu_threads_available", cpu_threads_available()}}},
             {"status", {{"running", running && !faulted && frame_seq > 0 && age < 5 && acceleration.detector_backend != "none"}, {"gallery_people", gallery.at("people").size()},
-                {"fps", acceleration.detector_backend == "none" ? 0 : fps},
+                {"fps", !running || faulted || age >= 5 || acceleration.detector_backend == "none" ? 0 : fps},
+                {"preview", std::move(preview)},
                 {"inference_ms", acceleration.detector_backend == "none" ? 0 : inference_ms}, {"frame_seq", frame_seq}, {"frame_at", frame_at},
                 {"frame_age_seconds", frame_seq ? age : -1.0}, {"uptime_s", std::chrono::duration<double>(Clock::now() - started).count()},
                 {"process_cpu_percent", process_cpu}, {"process_rss_bytes", process_rss},
                 {"storage_bytes", storage_bytes}, {"storage_limit_bytes", config.at("max_storage_mb").get<std::uint64_t>() * MiB},
                 {"captures_count", captures.size()}, {"error", error}, {"storage_error", storage_error},
-                {"capture_policy", {{"quality_rejected", capture_quality_rejected}, {"collecting", capture_collecting},
+                {"capture_policy", {{"focus_rejected", capture_focus_rejected}, {"crop_encodes", crop_encodes},
+                    {"quality_rejected", capture_quality_rejected}, {"collecting", capture_collecting},
                     {"duplicates_suppressed", capture_duplicates_suppressed}, {"saved", capture_saved}}},
                 {"acceleration", {{"requested_backend", acceleration.requested_backend}, {"state", acceleration.state},
                     {"detector_backend", acceleration.detector_backend}, {"recognition_backend", acceleration.recognition_backend},
@@ -792,6 +824,8 @@ public:
                     {"capture_resolutions", performance.capture_resolutions}, {"performance_profile", performance.performance_profile},
                     {"target_fps", performance.target_fps}, {"tile_passes", performance.tile_passes},
                     {"excluded_faces", performance.excluded_faces}, {"motion_paused", performance.motion_paused},
+                    {"preview_encoded", performance.preview_encoded}, {"sparse_nv12", performance.sparse_nv12},
+                    {"source_ms", performance.source_ms}, {"capture_copy_ms", performance.capture_copy_ms},
                     {"preview_width", performance.preview_width}, {"preview_height", performance.preview_height},
                     {"dlpu_active", acceleration.active()}}}}},
             {"faces", age < 5 ? faces : Json::array()}, {"captures", history}, {"people", public_people()}, {"groups", public_groups()},
@@ -849,6 +883,7 @@ public:
         tracks.clear();
         capture_duplicates = CaptureDuplicates{};
         faces = std::move(cleared_faces);
+        frames.clear();
         prune_people_files();
     }
     void remember_event(const RecognitionEvent& event) {
@@ -877,7 +912,10 @@ public:
     CaptureDuplicates capture_duplicates;
     std::uint64_t capture_quality_rejected = 0, capture_collecting = 0;
     std::uint64_t capture_duplicates_suppressed = 0, capture_saved = 0;
+    std::uint64_t capture_focus_rejected = 0, crop_encodes = 0;
     std::deque<Frame> frames;
+    std::deque<Clock::time_point> frame_times;
+    Clock::time_point preview_until{};
     Clock::time_point started = Clock::now(), last_frame_time = Clock::now(), last_event_save = Clock::now();
     std::uint64_t frame_seq = 0, storage_bytes = 0;
     std::string frame_at, error, storage_error;
@@ -899,7 +937,7 @@ public:
             (acceleration.detector_backend == "none" && !acceleration.error.empty());
         if (failed == faulted) return std::nullopt;
         faulted = failed;
-        if (failed) { tracks.clear(); faces = Json::array(); }
+        if (failed) { tracks.clear(); faces = Json::array(); frames.clear(); frame_times.clear(); fps = 0; }
         const std::string type = failed ? "fault" : "recovered";
         if (!event_rule_enabled(config, type)) return std::nullopt;
         RecognitionEvent event;
@@ -925,6 +963,13 @@ void LabRuntime::set_upload_processor(UploadProcessor processor) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->upload_processor = std::move(processor);
 }
+bool LabRuntime::preview_requested() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto now = Clock::now();
+    impl_->expire_previews(now);
+    return impl_->running && now < impl_->preview_until &&
+        (impl_->frames.empty() || now - impl_->frames.back().at >= Impl::preview_interval);
+}
 void LabRuntime::record_performance(const PerformanceSample& performance) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->performance = performance;
@@ -947,7 +992,10 @@ void LabRuntime::set_running(bool running) {
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->running = running;
-        if (!running) { impl_->faces = Json::array(); impl_->tracks.clear(); }
+        if (!running) {
+            impl_->faces = Json::array(); impl_->tracks.clear(); impl_->frames.clear();
+            impl_->frame_times.clear(); impl_->fps = 0; impl_->preview_until = {};
+        }
     }
     if (!running) impl_->events.set_presence(false);
 }
@@ -960,6 +1008,7 @@ void LabRuntime::reload_gallery() {
     impl_->capture_duplicates = CaptureDuplicates{};
     impl_->tracks.clear();
     impl_->faces = Json::array();
+    impl_->frames.clear();
     impl_->load_gallery();
 }
 void LabRuntime::flush() {
@@ -978,15 +1027,22 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
     const auto steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
     {
         std::lock_guard<std::mutex> lock(r.mutex);
-        r.width = width; r.height = height;
-        if (r.frame_seq) {
-            const auto dt = std::chrono::duration<double>(now - r.last_frame_time).count();
-            if (dt > 0) r.fps = r.fps == 0 ? 1.0 / dt : .8 * r.fps + .2 / dt;
+        if (r.width != width || r.height != height) {
+            r.frames.clear();
+            r.frame_times.clear();
         }
+        r.width = width; r.height = height;
+        // Count processed intervals over elapsed time. Averaging reciprocals
+        // of individual frame times overstates FPS during a burst or stall.
+        r.frame_times.push_back(now);
+        while (r.frame_times.size() > 96 || (r.frame_times.size() > 2 &&
+               now - r.frame_times[1] >= std::chrono::seconds(2))) r.frame_times.pop_front();
+        const auto elapsed = std::chrono::duration<double>(now - r.frame_times.front()).count();
+        r.fps = elapsed > 0 ? (r.frame_times.size() - 1) / elapsed : 0;
         r.last_frame_time = now;
         r.frame_at = iso_time(wall_now);
         r.inference_ms = inference_ms;
-        r.frames.push_back({++r.frame_seq, std::move(jpeg)});
+        ++r.frame_seq;
         if (performance) { r.performance = *performance; r.performance_frame_seq = r.frame_seq; }
         if (acceleration) r.acceleration = *acceleration;
         if (auto health = r.transition_health()) emissions.push_back(std::move(*health));
@@ -1002,12 +1058,13 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
             sample.zone = zone.name;
             return !zone.allow || zone.min_size > std::min(sample.face_width, sample.face_height);
         }), samples.end());
-        while (r.frames.size() > 3) r.frames.pop_front();
+        r.expire_previews(now);
         r.faces = Json::array();
         r.prune();
         const CaptureQualityLimits capture_limits{
             r.config.at("capture_min_detection_score"), r.config.at("capture_min_face_pixels"),
-            r.config.at("capture_min_eye_distance"), r.config.at("capture_min_sharpness")};
+            r.config.at("capture_min_eye_distance"), r.config.at("capture_min_sharpness"),
+            r.config.at("capture_min_focus")};
         const bool saving = r.config.at("save_captures");
         const auto threshold = r.config.at("match_threshold").get<double>();
         const auto margin = r.config.at("match_margin").get<double>();
@@ -1062,7 +1119,7 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
             if (!std::isfinite(sample.eye_distance) || sample.eye_distance < r.config.at("min_eye_distance").get<int>()) reason("eyes_too_close");
             if (!std::isfinite(sample.blur) || sample.blur < r.config.at("min_blur").get<int>()) reason("image_blurred");
             const CaptureMeasurements measurements{sample.detection_score, sample.face_width,
-                sample.face_height, sample.eye_distance, sample.blur};
+                sample.face_height, sample.eye_distance, sample.blur, sample.focus_score};
             double quality_score = sample.quality_score == -1 ? 100 * capture_quality_rank(measurements) : sample.quality_score;
             if (!std::isfinite(quality_score) || quality_score < 0 || quality_score > 100) {
                 quality_score = 0;
@@ -1117,9 +1174,15 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                 {"eye_distance", sample.eye_distance}, {"blur", sample.blur}, {"reasons", sample.quality_reasons},
                 {"score", std::lround(quality_score)}, {"brightness", sample.brightness}, {"contrast", sample.contrast},
                 {"crop_width", sample.crop_width}, {"crop_height", sample.crop_height}};
-            const bool capture_eligible = saving && eligible && !result.ambiguous &&
+            if (capture_focus_passes(sample.focus_score, 0))
+                quality["focus"] = std::lround(sample.focus_score);
+            if (saving && eligible && !capture_focus_passes(sample.focus_score, capture_limits.focus)) {
+                ++r.capture_focus_rejected;
+                quality["capture_reasons"] = Json::array({"low_focus"});
+            }
+            bool capture_eligible = saving && eligible && !result.ambiguous &&
                 capture_quality_passes(measurements, capture_limits) &&
-                !sample.thumbnail.empty() && sample.thumbnail.size() <= MaxJpeg;
+                (sample.encode_crop || (!sample.thumbnail.empty() && sample.thumbnail.size() <= MaxJpeg));
             if (eligible && person_id.empty()) {
                 const auto consistent = [&](const std::vector<float>& reference) {
                     if (reference.size() != sample.embedding.size()) return false;
@@ -1147,12 +1210,29 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                     else ++r.capture_collecting;
                 }
             } else if (now - track->last_capture >= std::chrono::seconds(r.config.at("capture_interval_seconds").get<int>())) {
-                const auto decision = track->capture_window.observe(quality_score / 100., steady_ms,
-                    r.config.at("capture_confirm_frames").get<unsigned>());
-                if (decision.replace_best)
+                const auto decision = track->capture_window.observe(capture_selection_rank(measurements, quality_score),
+                    steady_ms, r.config.at("capture_confirm_frames").get<unsigned>());
+                if (decision.replace_best && sample.encode_crop) {
+                    // Only compress a stable contender when it improves the
+                    // current window. No full camera buffer survives this call.
+                    ++r.crop_encodes;
+                    try { sample.encode_crop(sample); }
+                    catch (const std::exception&) { sample.thumbnail.clear(); }
+                    sample.encode_crop = {};
+                    capture_eligible = !sample.thumbnail.empty() && sample.thumbnail.size() <= MaxJpeg;
+                    quality["crop_width"] = sample.crop_width;
+                    quality["crop_height"] = sample.crop_height;
+                }
+                if (!capture_eligible) {
+                    track->capture_window.reset();
+                    track->best_capture.reset();
+                    quality["capture_reasons"] = Json::array({"jpeg_failed"});
+                    ++r.capture_quality_rejected;
+                } else if (decision.replace_best) {
                     track->best_capture = Impl::PendingCapture{sample, quality, wall_now, person_id,
                         display_name, result.score};
-                if (!decision.ready) ++r.capture_collecting;
+                }
+                if (!decision.ready && capture_eligible) ++r.capture_collecting;
                 else if (track->best_capture) {
                     // All metadata and the template come from the selected
                     // candidate, rather than mixing it with the latest frame.
@@ -1241,6 +1321,12 @@ std::vector<VisibleFace> LabRuntime::publish_frame(std::vector<FaceSample> sampl
                 emissions.push_back(std::move(event));
             }
         }
+        // Keep the boxes and timestamp from the exact frame encoded. State
+        // polling and the native camera player alone cannot enable the encoder.
+        if (!jpeg.empty() && r.running && !r.faulted) {
+            r.frames.push_back({r.frame_seq, std::move(jpeg), r.frame_at, now, r.faces});
+            while (r.frames.size() > 3) r.frames.pop_front();
+        }
         for (auto& track : r.tracks) if (!matched.count(track.id)) {
             track.streak = 0; track.candidate.clear(); track.capture_id.clear();
             track.capture_window.reset(); track.best_capture.reset();
@@ -1278,6 +1364,10 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                     !std::all_of(it->second.begin(), it->second.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
                     invalid("A valid frame sequence is required.");
                 const auto seq = std::stoull(it->second);
+                const auto now = Clock::now();
+                r.expire_previews(now);
+                if (r.running && seq > 0 && seq <= r.frame_seq)
+                    r.preview_until = now + Impl::preview_lease;
                 for (const auto& frame : r.frames) if (frame.seq == seq) return {200, "image/jpeg", frame.jpeg, {}};
                 throw RequestError(404, "frame_expired", "This frame has expired. Request the current state.");
             }
@@ -1327,6 +1417,7 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
             return json_response(result);
         };
         if (request.op == "settings") {
+            if (body.empty()) invalid("No settings were supplied. Refresh the application and try again.");
             const auto old = r.config;
             const auto replacement = validated_settings(old, body);
             if (old.at("webhook_url") != replacement.at("webhook_url") &&
@@ -1340,7 +1431,7 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
             catch (...) { std::string ignored; r.events.configure(to_event_config(old), ignored); throw; }
             lock.lock();
             r.config = replacement;
-            r.tracks.clear(); r.faces = Json::array();
+            r.tracks.clear(); r.faces = Json::array(); r.frames.clear();
             r.pending_count = r.count_observations = r.last_face_count = 0;
             r.capture_duplicates = CaptureDuplicates{};
             r.prune();
@@ -1433,6 +1524,9 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
             const auto minimum_sharpness = std::max(options.at("min_blur").get<int>(), options.value("capture_min_sharpness", 60));
             const auto score = evaluated.quality_score == -1 ? 100 * capture_quality_rank({evaluated.detection_score,
                 evaluated.face_width, evaluated.face_height, evaluated.eye_distance, evaluated.blur}) : evaluated.quality_score;
+            if (evaluated.quality_reasons.empty() &&
+                !capture_focus_passes(evaluated.focus_score, options.at("capture_min_focus")))
+                evaluated.quality_reasons.push_back("low_focus");
             if (!numeric || !std::isfinite(score) || score > 100 || score < options.at("min_quality_score").get<int>() ||
                 !evaluated.quality_reasons.empty() || !valid_embedding(evaluated.embedding) || evaluated.detection_score > 1 ||
                 evaluated.detection_score < minimum_detection || std::min(evaluated.face_width, evaluated.face_height) < minimum_face ||
@@ -1452,7 +1546,7 @@ HttpResponse LabRuntime::handle(const HttpRequest& request) {
                 else if (has_reason("face_too_small") || has_reason("eyes_too_close") ||
                     (numeric && (std::min(evaluated.face_width, evaluated.face_height) < minimum_face || evaluated.eye_distance < minimum_eyes)))
                     message = "The face is too small in this photo. Choose a closer photo with more detail between the eyes.";
-                else if (has_reason("image_blurred") || (numeric && evaluated.blur < minimum_sharpness))
+                else if (has_reason("image_blurred") || has_reason("low_focus") || (numeric && evaluated.blur < minimum_sharpness))
                     message = "The face is blurred. Choose a sharper, well-lit photo without motion blur.";
                 else if (has_reason("underexposed") || has_reason("overexposed") || has_reason("low_contrast"))
                     message = "Choose a photo with even lighting and more detail in the face.";

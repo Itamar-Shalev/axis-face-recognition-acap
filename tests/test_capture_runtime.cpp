@@ -30,7 +30,7 @@ face_lab::FaceSample sample(std::size_t index = 0, float x = .1F) {
     value.box = {x, .1F, x + .15F, .4F};
     value.detection_score = .97;
     value.face_width = 140; value.face_height = 160;
-    value.eye_distance = 45; value.blur = 100;
+    value.eye_distance = 45; value.blur = 100; value.focus_score = 90;
     value.embedding = unit(index); value.thumbnail = jpeg();
     return value;
 }
@@ -98,6 +98,47 @@ void test_reject_quality_and_keep_old_history() {
         "Rejected observation count explains capture filtering");
 }
 
+void test_focus_and_lazy_encoding() {
+    Fixture f;
+    auto value = sample();
+    value.blur = 250;
+    value.focus_score = 38;
+    value.thumbnail.clear();
+    unsigned encodes = 0;
+    value.encode_crop = [&](face_lab::FaceSample& s) {
+        ++encodes;
+        s.thumbnail = jpeg(std::to_string(static_cast<int>(s.focus_score)));
+        s.crop_width = 180; s.crop_height = 200;
+    };
+    f.publish({value}, 5);
+    auto state = f.state();
+    auto face = state.at("faces")[0];
+    require(face.at("eligible") && !face.at("capture_eligible") && face.at("quality").at("focus") == 38 &&
+            face.at("quality").at("capture_reasons")[0] == "low_focus", "Soft faces can still be compared");
+    require(state.at("captures").empty() && encodes == 0 &&
+            state.at("status").at("capture_policy").at("focus_rejected") == 5, "Noise must not bypass the focus gate");
+    value.focus_score = 70; f.publish({value});
+    value.blur = 80; value.focus_score = 94; f.publish({value});
+    value.blur = 230; value.focus_score = 65; f.publish({value}, 8);
+    state = f.state();
+    require(encodes == 2 && state.at("status").at("capture_policy").at("crop_encodes") == 2,
+            "Encode only improving candidates, skipping cooldown and lower ranked frames");
+    require(state.at("captures").size() == 1, "One stable window saves one capture");
+    const auto best = state.at("captures")[0];
+    require(best.at("quality").at("focus") == 94 && best.at("quality").at("crop_width") == 180 &&
+            f.request("GET", "capture", {}, {{"id", best.at("id").get<std::string>()}}).body == jpeg("94"),
+            "Focus, crop dimensions and JPEG must come from the same winning observation");
+    Fixture broken;
+    value.encode_crop = [](face_lab::FaceSample&) { throw std::runtime_error("encoder failed"); };
+    broken.publish({value}, 5);
+    require(broken.state().at("captures").empty() && !broken.state().at("faces")[0].at("capture_eligible"),
+            "An encoder failure must not save empty images");
+    Fixture disabled({{"save_captures", false}});
+    disabled.publish({value}, 6);
+    require(disabled.state().at("status").at("capture_policy").at("crop_encodes") == 0,
+            "Disabled storage must never call the encoder");
+}
+
 void test_best_frame_and_deduplication() {
     Fixture fixture;
     auto initial = sample();
@@ -154,7 +195,7 @@ void test_legacy_settings_and_input_bounds() {
     require(settings.at("detection_threshold") == .5 && settings.at("capture_interval_seconds") == 2,
         "Upgrade retains previous user settings");
     require(settings.at("capture_min_detection_score") == .9 && settings.at("capture_min_sharpness") == 60 &&
-        settings.at("capture_duplicate_seconds") == 30, "Existing settings gain quality and dedup defaults");
+        settings.at("capture_duplicate_seconds") == 30 && settings.at("capture_min_focus") == 55, "Existing settings gain quality and dedup defaults");
     auto weak = sample(); weak.detection_score = .86;
     fixture.publish({weak}, 8);
     require(fixture.state().at("captures").empty(), "Old permissive recognition settings do not weaken new capture defaults");
@@ -169,6 +210,7 @@ void test_legacy_settings_and_input_bounds() {
 
 int main() {
     test_reject_quality_and_keep_old_history();
+    test_focus_and_lazy_encoding();
     test_best_frame_and_deduplication();
     test_two_faces_and_interrupted_streak();
     test_legacy_settings_and_input_bounds();

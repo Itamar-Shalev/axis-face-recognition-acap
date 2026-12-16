@@ -1,4 +1,4 @@
-# Distributing Face Recognition Lab 0.4.0 on ARTPEC-9 cameras
+# Distributing Face Recognition Lab 0.4.1 on ARTPEC-9 cameras
 
 The application package contains program code, GUI assets, public model files
 and licenses. It must not contain enrolled identities, reference photographs,
@@ -6,7 +6,7 @@ captured faces, webhook tokens, camera addresses or device ownership keys.
 Each new camera starts with its own settings and gallery; enroll through its GUI
 or deliberately import a private gallery backup.
 
-Version 0.4.0 preserves the application name and SFace gallery format. A new
+Version 0.4.1 preserves the application name and SFace gallery format. A new
 build requires fresh device acceptance and an AXIS signature for ordinary
 installation. Verify the package version and checksum before distributing it.
 
@@ -98,22 +98,24 @@ publish artifacts, but this project has no automated signing integration with
 the AXIS service. Development iterations can use appropriately authorized
 Developer Mode cameras until the final EAP is ready for signing.
 
-## Include the previously calibrated 0.3.0 detector
+## Include the calibrated detector from signed 0.4.0 or 0.3.0
 
 Keep the original signed installer outside the checkout. From the repository
 root, supply the exact vendor values from the signing account and the path
 to the original signed installer.
 
 ```powershell
-py .\scripts\build.py --vendor-id YOUR_ACTUAL_VENDOR_ID --vendor "Exact portal vendor name" --reuse-detector-from "..\signed_Face_Recognition_Lab_0_3_0_aarch64.eap"
+py .\scripts\build.py --vendor-id YOUR_ACTUAL_VENDOR_ID --vendor "Exact portal vendor name" --reuse-detector-from "..\signed_Face_Recognition_Lab_0_4_0_aarch64.eap"
 ```
 
-The helper checks the full archive against SHA-256
+The helper checks the full archive against the SHA-256 digest for 0.4.0
+`a606b702bf4bef8a562fcce1ec1e130d71000bceb799257324e3258f361738b4`
+or 0.3.0
 `40cc4216ccfbc809c4e3457482181d8d46529023c4d82419ad1f522dbe534b41`
 and verifies the model and runtime contract separately. It copies only
 `model/yunet_int8.tflite` and `model/yunet_runtime.json` from that archive.
-This content check applies to one known file. It cannot verify other AXIS
-signatures or transfer a signature to 0.4.0. The resulting EAP is unsigned.
+This content check applies to these two known files. It cannot verify other AXIS
+signatures or transfer a signature to 0.4.1. The resulting EAP is unsigned.
 Use the signing process above before ordinary installation.
 
 ## Build with a newly calibrated detector
@@ -143,7 +145,7 @@ software compatibility separately in its
 
 This build targets ACAP Native SDK 13 and AXIS OS **13.0.114 or later within major
 version 13**, as declared by its manifest. It uses the camera's video capture,
-overlay, AXIS Event, HTTP and networking facilities. Version 0.4.0 also links
+overlay, AXIS Event, HTTP and networking facilities. Version 0.4.1 also links
 Larod and requests the optional DLPU resource. A compatible packaged TFLite
 candidate can run YuNet on `a9-dlpu-tflite`; SFace remains on the CPU. The presence
 of ARTPEC-9 hardware or the resource declaration alone does not activate that path.

@@ -61,6 +61,59 @@ void tensor_matches(const nlohmann::json& actual, const yunet::Tensor& expected)
         " dtype=" + field("dtype", 32) + " bytes=" + field("bytes", 32));
 }
 }
+// Pack only the four source pixels that each DLPU input pixel actually
+// depends on. For 3840x2160 -> 640x360, OpenCV's INTER_LINEAR sample centre
+// is (6x+2.5, 6y+2.5). Each 2x2 patch shares one chroma pair. Converting the
+// patches *before* interpolation preserves colour clipping and rounding.
+// This intermediate must never feed SFace, quality, saved crops or preview.
+const cv::Mat& UhdNv12::detector_input(const cv::Mat& raw) {
+    CV_Assert(raw.type() == CV_8UC1 && raw.cols == 3840 && raw.rows == 3240);
+    packed_.create(1080, 1280, CV_8UC1);
+    for (int y = 0; y < 360; ++y) {
+        const auto* y0 = raw.ptr(6*y + 2);
+        const auto* y1 = raw.ptr(6*y + 3);
+        const auto* uv = raw.ptr(2160 + 3*y + 1);
+        auto* a = packed_.ptr(2*y);
+        auto* b = packed_.ptr(2*y + 1);
+        auto* c = packed_.ptr(720 + y);
+        for (int x = 0; x < 640; ++x) {
+            const int i = 6*x + 2;
+            a[2*x] = y0[i]; a[2*x+1] = y0[i+1];
+            b[2*x] = y1[i]; b[2*x+1] = y1[i+1];
+            c[2*x] = uv[i]; c[2*x+1] = uv[i+1];
+        }
+    }
+    cv::cvtColor(packed_, bgr_, cv::COLOR_YUV2BGR_NV12);
+    // The ARM 2:1 cv::resize fast path can round differently from
+    // the original 6:1 path. Apply its exact half-pixel weights once.
+    input_.create(360, 640, CV_8UC3);
+    for (int y = 0; y < input_.rows; ++y) {
+        const auto* a = bgr_.ptr(2*y);
+        const auto* b = bgr_.ptr(2*y+1);
+        auto* out = input_.ptr(y);
+        for (int x = 0; x < input_.cols; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const int i = 6*x+c;
+                out[3*x+c] = static_cast<unsigned char>((a[i]+a[i+3]+b[i]+b[i+3]+2) >> 2);
+            }
+    }
+    return input_;
+}
+
+// The camera producer owns a tightly packed copy even for pitched input.
+// Address both planes at original resolution, preserving the UV sample phase
+// and the full-frame coordinates used by the quality and alignment routines.
+void UhdNv12::convert_window(const cv::Mat& raw, const cv::Rect& rect, cv::Mat& bgr) {
+    CV_Assert(raw.type() == CV_8UC1 && raw.cols == 3840 && raw.rows == 3240);
+    CV_Assert(rect.x >= 0 && rect.y >= 0 && rect.width > 0 && rect.height > 0 &&
+              rect.x <= 3840 - rect.width && rect.y <= 2160 - rect.height &&
+              ((rect.x | rect.y | rect.width | rect.height) & 1) == 0);
+    bgr.create(2160, 3840, CV_8UC3);
+    const cv::Mat uv = raw.rowRange(2160, 3240).reshape(2);
+    const cv::Rect chroma(rect.x/2, rect.y/2, rect.width/2, rect.height/2);
+    cv::cvtColorTwoPlane(raw(rect), uv(chroma), bgr(rect), cv::COLOR_YUV2BGR_NV12);
+}
+
 DlpuDetector::DlpuDetector(std::string directory, std::string executable)
     : directory_(std::move(directory)), executable_(std::move(executable)) {}
 void DlpuDetector::load_contract() {
@@ -134,9 +187,13 @@ bool DlpuDetector::detect(const cv::Mat& bgr, float score, float nms, int top_k,
     try {
         if (bgr.type() != CV_8UC3 || bgr.empty()) throw std::invalid_argument("DLPU input must be an 8-bit BGR image");
         const auto transform = yunet::make_transform(bgr.cols, bgr.rows);
-        cv::resize(bgr, resized_, cv::Size(transform.resized_width, transform.resized_height), 0, 0, cv::INTER_LINEAR);
-        if (!resized_.isContinuous()) resized_ = resized_.clone();
-        yunet::quantize_bgr(*contract_, resized_.ptr<std::uint8_t>(), resized_.total() * 3, transform, input_);
+        const cv::Size target(transform.resized_width, transform.resized_height);
+        const cv::Mat* pixels = &bgr;
+        if (bgr.size() != target || !bgr.isContinuous()) {
+            cv::resize(bgr, resized_, target, 0, 0, cv::INTER_LINEAR);
+            pixels = &resized_;
+        }
+        yunet::quantize_bgr(*contract_, pixels->ptr<std::uint8_t>(), pixels->total() * 3, transform, input_);
         double job_ms = 0;
         const auto& packed = worker_.infer(input_, job_ms);
         std::size_t total = 4;

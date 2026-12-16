@@ -1,3 +1,45 @@
+# Validation record for 0.4.1 · 17 December 2026
+
+**Device measurements below are from 0.4.0.** The 0.4.1 checks cover software behavior on the host and under emulation. Camera throughput, missed captures and image quality still need a matched device comparison.
+
+## Operator observations on 0.4.0
+
+The camera supplied 3840 × 2160 NV12 frames to VDO. Detection ran on the ARTPEC-9 DLPU and SFace ran on the CPU. The Balanced profile had a 15 FPS ceiling, four CPU threads and no extra tiles.
+
+| Observation | Result |
+|---|---|
+| Browser H.264 playback, single reading | 3840 × 2160 at 25.1 displayed FPS |
+| Analysis benchmark | 416 processed frames in 60.02 seconds, **6.93 FPS** |
+| 56 sampled processing times | Median 83.2 ms, 95th percentile 265.4 ms |
+| Single diagnostic reading | 90.1 ms total, 23.3 ms detection including a 4.9 ms DLPU job, 0.0 ms quality and comparison, 41.6 ms preview encoding |
+
+Preview encoding consumed a large share of that one frame. Its cost varies, so subtracting 41.6 ms from the benchmark cannot predict the new FPS. Some saved images appeared soft despite high quality scores. These observations motivated on-demand preview and a separate focus check. They do not establish a calibrated focus threshold.
+
+The operator supplied a signed 0.4.0 EAP of 46,879,841 bytes with SHA-256 `a606b702bf4bef8a562fcce1ec1e130d71000bceb799257324e3258f361738b4`. Its first 46,878,992 bytes match the unsigned digest recorded below. This checks payload continuity only. AXIS signature verification is separate and 0.4.1 needs its own signature.
+
+## Software checks for 0.4.1
+
+The unsigned `Face_Recognition_Lab_0_4_1_aarch64.eap` contains 46,893,001 bytes. SHA-256 is `812bd7a021000d1b4fe4662f68fd8219c39456e1d8f4ad807743ebb97dfcd326`. Signing will change this value. AXIS Native SDK 13.0.0 validated manifest schema 2.3.0 and built the aarch64 executable. All 49 archive paths match the signed baseline. The executable, manifest version and six web assets changed. Runtime libraries, vendor, calibrated detector, ONNX models, licenses and certificate bundle match 0.4.0.
+
+Local checks passed for 117 Python tests, 72 JavaScript tests and 16 native test executables. ARM64 emulation exercised the executable, both ONNX models, 42 quality checks and 39 parity checks.
+
+| Area | Evidence and limits |
+|---|---|
+| Detector input | Under ARM64 QEMU with OpenCV 4.14.0, selective and full conversion of synthetic UHD NV12 produced identical values for all 737,280 bytes of the quantized YuNet input. The tests also exercise padded rows, invalid buffers, fallback selection and crop boundaries. |
+| Face pixels | ARM64 emulation matched 12 aligned images and their JPEGs, including edge crops, and two 128-element SFace vectors. A separate host comparison alternated selective and full conversion at the center and four corners. All 15 observations matched for alignment, normalized SFace vector, quality, focus and JPEG bytes. |
+| Capture decisions | Native tests cover clear, dim and grainy patterns, noise over blur, directional motion, disabling the focus threshold, disabling storage, candidate ranking and deferred encoding. A synthetic UHD source produced an 800 × 960 crop. Patterns verify decisions under controlled conditions. Real faces and sensor noise require field testing. |
+| Runtime | Host tests cover adaptive rate changes, preview demand and expiry, synchronized metadata, storage counters and CPU fallback. Larod lifecycle tests use a simulated service. Local FastCGI socket creation was denied, so socket-level verification depends on Linux CI. |
+| Web UI | Chromium 156 decoded a synthetic 3840 × 2160 H.264 stream and saved a snapshot at the same dimensions without requesting synchronized JPEGs. Simulated responses exercised preview warm-up, expired boxes, recovery, zone editing, pause, privacy, mixed capture history, original JPEG proportions, CSV and benchmark export. Layout checks covered six views at five widths in English and Hebrew. |
+
+## Pending on hardware for 0.4.1
+
+1. Record camera model, AXIS OS, gallery size and lighting. Reproduce the 0.4.0 settings above, verify VDO dimensions and active DLPU inference, then repeat the same scene after upgrading.
+2. Follow the [paired benchmark procedure](CAMERA_PIPELINE.md#compare-two-runs). Compare FPS, sampled latency, dropped frames, CPU and memory. Check when selective conversion and preview encoding actually ran. Record CPU fallback separately.
+3. With consented encounters, inspect full saved crops under motion, daylight and IR. Record useful photos per encounter, missed opportunities, low-focus rejections and duplicate suppression. Evaluate false accepts and false rejects on separate labeled data.
+4. Follow the [hardware acceptance checklist](CAMERA_PIPELINE.md#hardware-acceptance-checklist), including camera restart, source changes and 24-hour and 72-hour operation. Verify event delivery to the deployed AXIS, MQTT and Node-RED environment. Share only anonymized aggregate results.
+
+---
+
 # Validation record for 0.4.0 · 16 December 2026
 
 ## Release candidate

@@ -16,7 +16,7 @@ inline void add_v4_defaults(nlohmann::json& settings) {
     settings.update({{"capture_resolution", "auto"}, {"crop_max_edge", 640},
         {"crop_jpeg_quality", 90}, {"performance_profile", "balanced"},
         {"lighting_mode", "auto"}, {"tiling", false}, {"pause_on_motion", false},
-        {"camera_overlay", true}, {"min_quality_score", 0}, {"save_captures", true},
+        {"camera_overlay", true}, {"min_quality_score", 0}, {"capture_min_focus", 55}, {"save_captures", true},
         {"save_events", true}, {"zones", nlohmann::json::array()}});
     settings.update(event_settings_defaults());
 }
@@ -65,7 +65,7 @@ inline bool apply_v4_setting(nlohmann::json& previous, const nlohmann::json& pat
     else if (key == "lighting_mode") valid = v == "auto" || v == "day" || v == "ir";
     else if (key == "crop_max_edge") valid = settings_detail::in_range(v, 160, 1280);
     else if (key == "crop_jpeg_quality") valid = settings_detail::in_range(v, 55, 95);
-    else if (key == "min_quality_score") valid = settings_detail::in_range(v, 0, 100);
+    else if (key == "min_quality_score" || key == "capture_min_focus") valid = settings_detail::in_range(v, 0, 100);
     else if (key == "save_captures" || key == "save_events" || key == "pause_on_motion" ||
              key == "tiling" || key == "camera_overlay") valid = v.is_boolean();
     else if (key == "zones") {
