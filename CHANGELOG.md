@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.4.0 · 2026-12-16 · hardware validation pending
+## 0.4.1 · 2026-12-17 · signing candidate
+
+- Skip synchronized JPEG work without viewers, pair encoded frames with their own metadata and update the calibration collector.
+- Reduce UHD NV12 conversion on the ARTPEC-9 path, retain original pixels for SFace and crops, and adjust the adaptive rate in shorter windows.
+- Add a noise-aware focus cutoff and rank candidates by focus and quality. Defer compression until a candidate improves the selection.
+- Fix empty settings submissions and deterministic ordering of simultaneous captures after restart. Add bilingual diagnostics, export fields and regression tests.
+- Support the verified signed 0.4.0 archive as a pinned source for local detector reuse.
+
+See [upgrade notes](docs/RELEASE_0.4.1.md) and the [validation record](docs/VALIDATION.md).
+
+## 0.4.0 · 2026-12-16 · [signed prerelease](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.4.0)
 
 - Negotiate native video and analytics separately, up to 4K UHD. Crop faces at the source, support selective scanning, apply zones before comparison and report negotiated dimensions.
 - Adapt processing to measured cost and drops. Show timing, process memory, CPU and verified detector status. Export a timed diagnostic report.

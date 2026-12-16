@@ -6,13 +6,17 @@ By [Itamar Shalev](https://github.com/Itamar-Shalev) · [User guide](docs/GUI_GU
 
 [מדריך התחלה מהירה בעברית](docs/QUICKSTART_HE.md)
 
-## Version 0.4.0 · 4K camera analytics
+## Version 0.4.1 · Faster UHD processing and focus-aware captures
 
-**Release candidate for on-camera testing.** Version 0.4.0 keeps the existing application name and SFace gallery. Back up the gallery and upgrade in place. The new EAP needs a fresh AXIS signature for ordinary installation.
+[Signed 0.4.0](https://github.com/Itamar-Shalev/axis-face-recognition-acap/releases/tag/v0.4.0) · [0.4.1 changes and upgrade](docs/RELEASE_0.4.1.md) · [Benchmark and open work](https://github.com/Itamar-Shalev/axis-face-recognition-acap/issues/6)
+
+**0.4.1 is an unsigned test candidate.** It keeps the existing application, vendor identity and SFace gallery. Back up the gallery and upgrade in place after signing. Review settings saved in 0.4.0, which could show success after submitting an empty form.
+
+The new pipeline skips unused preview JPEGs and converts selected 4K NV12 pixels on the DLPU path. A separate focus check and best-frame ranking target soft, noisy captures. The 0.4.0 camera baseline was **6.93 analyzed FPS** over 60 seconds at 4K. The 0.4.1 device comparison is pending.
 
 Select **Max** in the live player and **Auto** under **Settings → Face image source**. Check the decoded video size and the actual VDO size separately. When both show 3840 × 2160, the browser receives UHD video and the application crops faces directly from the UHD camera frame. The detector receives a smaller image. See [how to verify the camera pipeline](docs/CAMERA_PIPELINE.md).
 
-| Area | Changes in 0.4.0 |
+| Area | Application capabilities |
 | --- | --- |
 | Video | Per-codec resolution discovery, FPS selection, fullscreen, zoom, pause, snapshots and source diagnostics |
 | Detection | Adaptive FPS profiles, optional rotating tiles, up to 16 inclusion or exclusion zones, scene movement pause and overlay control |
@@ -22,7 +26,7 @@ Select **Max** in the live player and **Auto** under **Settings → Face image s
 | Diagnostics | Hebrew and English controls, RTL layout, session privacy mask, measured timings, CPU and memory charts, timed JSON reports |
 | Integrations | AXIS events, camera MQTT publication, scheduled rules, identity redaction, retries and an [importable Node-RED flow](docs/face-lab.json) |
 
-Read the [release notes](docs/RELEASE_0.4.0.md) and [test record](docs/VALIDATION.md) before deployment. No real-world improvement in throughput or false matches is claimed until the target camera and scene have been measured.
+Read the [release notes](docs/RELEASE_0.4.1.md) and [test record](docs/VALIDATION.md) before deployment. No real-world improvement in throughput or false matches is claimed until the target camera and scene have been measured.
 
 ### Target and current limits
 
@@ -31,7 +35,7 @@ Read the [release notes](docs/RELEASE_0.4.0.md) and [test record](docs/VALIDATIO
 | Initial camera | AXIS Q1728 |
 | Hardware / architecture | ARTPEC-9 / `aarch64` |
 | AXIS OS / SDK | OS 13.0.114–13.x / ACAP Native SDK 13.0.0 |
-| Package | `face_recognition`, version `0.4.0` |
+| Package | `face_recognition`, version `0.4.1` |
 | Models | Pinned YuNet/SFace ONNX CPU models; optional checksum-bound YuNet int8 TFLite detector and tensor contract |
 | Execution | Auto uses `a9-dlpu-tflite` when a valid candidate completes real inference; otherwise explicit CPU fallback. SFace remains CPU; up to 4 OpenCV threads |
 | Source / detector | VDO NV12 or RGB24 up to 3840 × 2160. CPU detector edge 320/480/640. DLPU detector input fixed at 640 × 384 with padding |
@@ -39,11 +43,7 @@ Read the [release notes](docs/RELEASE_0.4.0.md) and [test record](docs/VALIDATIO
 | Analysis rate | Default ceiling 15 FPS, configurable 1–30. The actual measured throughput depends on face count, camera load and settings |
 | Preview rate | Native stream defaults to 25 FPS with independent selection. The camera capture mode, network and browser determine the achieved rate |
 
-This is an independent project under active development. The user's 0.2.4
-multi-camera report establishes installation and basic operation, not a controlled
-accuracy, uptime or performance benchmark. No ARTPEC-9 DLPU compilation result,
-DLPU speedup or 0.4.0 hardware acceptance is claimed from host tests. See the
-dated [validation record](docs/VALIDATION.md).
+This is an independent project under active development. The 0.4.0 field observations confirm UHD input and active DLPU detection on the tested configuration. See the [validation record](docs/VALIDATION.md) for the limits of these measurements.
 
 ## Install and open
 
@@ -140,7 +140,7 @@ Docker Desktop with Linux containers, Python 3.10+ and an internet connection ar
 needed on the build computer. The SDK image cross-compiles the target binary.
 
 ```powershell
-git clone --branch feat/v0.4.0-edge-analytics https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
+git clone --branch perf/v0.4.1-4k-captures https://github.com/Itamar-Shalev/axis-face-recognition-acap.git
 cd axis-face-recognition-acap
 py scripts/build.py --vendor-id YOUR_VENDOR_ID
 ```
@@ -162,8 +162,8 @@ package job succeeds. Automatic push/PR builds use a synthetic vendor ID and
 discard their packages. Manual builds create the installable development EAP;
 signing remains a separate official service operation.
 
-To reuse the exact calibrated YuNet detector from the signed 0.3.0 package, add
-`--reuse-detector-from PATH_TO_SIGNED_030_EAP` locally. The builder checks the
+To reuse the exact calibrated YuNet detector from signed 0.4.0 or 0.3.0, add
+`--reuse-detector-from PATH_TO_SIGNED_EAP` locally. The builder checks the
 archive and both model files against pinned hashes. The previous signature,
 application binary and private conversion inputs stay outside the Docker build.
 See [distribution](docs/DISTRIBUTION.md) for the complete command.

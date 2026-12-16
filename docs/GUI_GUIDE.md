@@ -1,4 +1,4 @@
-# Face Recognition Lab 0.4.0 camera guide
+# Face Recognition Lab 0.4.1 camera guide
 
 ## Install or upgrade
 
@@ -15,7 +15,7 @@ Writes use a temporary session obtained from the authenticated camera API. If a 
 
 **Face image source** independently selects the VDO stream used for recognition. Auto prefers the largest advertised NV12 or RGB24 source up to 4K. Check **Face source** and the diagnostics panel for actual dimensions, fallback details and measured analysis FPS. A 4K browser stream alone does not establish a 4K analysis source.
 
-**Analyzed frames** shows synchronized boxes, scores and names. This JPEG preview is limited to a 1280-pixel longest edge to save CPU time. The application maps landmarks back to the original VDO frame for recognition and saved crops. The default JPEG crop limit is 640 pixels, adjustable from 160 to 1280. Small faces keep their original size. Each file has a 256 KiB budget.
+**Analyzed frames** shows synchronized boxes, scores and names. The shared encoder starts on demand, so the first image may take a moment. This JPEG preview is limited to a 1280-pixel longest edge to save CPU time. The application maps landmarks back to the original VDO frame for recognition and saved crops. The default JPEG crop limit is 640 pixels, adjustable from 160 to 1280. Small faces keep their original size. Each file has a 256 KiB budget.
 
 ## Register and manage people
 
@@ -48,7 +48,10 @@ The gallery accepts up to **1,000 people**, **2,000 templates total**, **20 refe
 | Confirmations | 2 | Consistent accepted comparisons before an identity event |
 | Event cooldown / capture interval | 10 / 5 s | Per-track event and image spacing |
 | Capture score / face size / eye distance / sharpness | 0.90 / 100 px / 32 px / 60 | Additional gates for saved faces |
+| Minimum capture focus | 55 | Noise-aware detail score from 0 to 100 for stored images and uploaded references |
 | Capture confirmations / duplicate window | 3 / 30 s | Best qualified crop and duplicate suppression |
+
+Focus affects new saved photos and uploads. If blur persists, try 60 or 65 and check for missed captures. Set it to zero to remove the extra cutoff. Each burst ranks qualified frames by 70% focus and 30% quality. Older images without a focus measurement keep their history.
 
 Borderline matches can require an extra confirming observation. A quality score ranks image usefulness, while similarity describes a comparison with an enrolled identity. Neither establishes liveness or a calibrated probability. Test representative day and night samples before changing thresholds.
 
