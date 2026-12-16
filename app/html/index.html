@@ -44,7 +44,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     <aside class="sidebar" aria-label="Application navigation">
-      <a class="brand" href="#live"><span class="brand-mark"><svg><use href="#i-face"/></svg></span><span>Face Recognition<span class="brand-sub">LAB · 0.4.0</span></span></a>
+      <a class="brand" href="#live"><span class="brand-mark"><svg><use href="#i-face"/></svg></span><span>Face Recognition<span class="brand-sub">LAB · 0.4.1</span></span></a>
       <nav class="nav" aria-label="Sections">
         <a class="nav-link active" href="#live" data-view="live" aria-current="page"><svg><use href="#i-live"/></svg><span>Live overview</span><span class="nav-live-dot" aria-hidden="true"></span></a>
         <a class="nav-link" href="#captures" data-view="captures"><svg><use href="#i-captures"/></svg><span>Face captures</span><span class="nav-count" id="nav-capture-count">—</span></a>
@@ -84,6 +84,7 @@
             <article class="metric"><span class="metric-label">Faces in frame</span><div><strong id="metric-faces">—</strong><span class="metric-unit">detected</span></div><span class="metric-foot" id="metric-frame-detail">Awaiting camera frames</span></article>
             <article class="metric"><span class="metric-label">Known faces</span><div><strong id="metric-known">—</strong><span class="metric-unit">matched</span></div><span class="metric-foot"><span class="legend-dot known"></span>Above matching threshold</span></article>
             <article class="metric"><span class="metric-label">Unrecognized</span><div><strong id="metric-unknown">—</strong><span class="metric-unit">faces</span></div><span class="metric-foot"><span class="legend-dot unknown"></span>No accepted match</span></article>
+            <article class="metric"><span class="metric-label">Video speed</span><div><strong id="metric-video-fps">—</strong><span class="metric-unit">FPS</span></div><span class="metric-foot" id="metric-video-detail">Waiting for video</span></article>
             <article class="metric"><span class="metric-label">Analysis speed</span><div><strong id="metric-fps">—</strong><span class="metric-unit">FPS</span></div><span class="metric-foot" id="metric-inference">Measured on the device</span></article>
           </div>
 
@@ -205,6 +206,8 @@
                 <div><dt>Actual VDO source</dt><dd id="diag-source">—</dd></div>
                 <div><dt>Analysis preview</dt><dd id="diag-preview">—</dd></div>
                 <div><dt>Profile</dt><dd id="diag-profile">—</dd></div>
+                <div><dt>Pixel conversion</dt><dd id="diag-conversion">—</dd></div>
+                <div><dt>VDO copy in parallel</dt><dd id="diag-copy">—</dd></div>
                 <div><dt>Extra tiles</dt><dd id="diag-tiles">—</dd></div>
                 <div><dt>Skipped frames</dt><dd id="diag-skipped">—</dd></div>
               </dl>
@@ -218,8 +221,11 @@
                 <div><dt>Face detection</dt><dd id="diag-detection">—</dd></div>
                 <div><dt>Quality and comparison</dt><dd id="diag-comparison">—</dd></div>
                 <div><dt>Preview encoding</dt><dd id="diag-encoding">—</dd></div>
+                <div><dt>Source preparation</dt><dd id="diag-source-ms">—</dd></div>
+                <div><dt>Time per frame at target FPS</dt><dd id="diag-budget">—</dd></div>
                 <div><dt>CPU threads</dt><dd id="diag-threads">—</dd></div>
               </dl>
+              <p>Source preparation measures pixel conversion separately. VDO copies run in parallel. Compare the total frame time with the time available at the target rate.</p>
             </article>
             <article class="panel">
               <div class="panel-heading"><h2>Application activity</h2></div>
@@ -227,6 +233,7 @@
                 <div><dt>Uptime</dt><dd id="diag-uptime">—</dd></div>
                 <div><dt>Analyzed frames</dt><dd id="diag-frames">—</dd></div>
                 <div><dt>Failed quality checks</dt><dd id="diag-rejected">—</dd></div>
+                <div><dt>Rejected for low focus</dt><dd id="diag-focus-rejected">—</dd></div>
                 <div><dt>Duplicates suppressed</dt><dd id="diag-duplicates">—</dd></div>
                 <div><dt>Stored captures</dt><dd id="diag-stored">—</dd></div>
                 <div><dt>Storage used</dt><dd id="diag-storage">—</dd></div>
@@ -256,7 +263,7 @@
               <p class="fieldset-description">DLPU acceleration applies to face detection. Identity comparison uses SFace on the CPU, preserving compatibility with registered people. The processor status above reports what is actually running.</p>
             </fieldset>
             <fieldset class="panel settings-panel"><legend>Recognition</legend><p class="fieldset-description">Control which faces qualify and when an identity is accepted.</p><div id="recognition-fields" class="form-grid"></div></fieldset>
-            <fieldset class="panel settings-panel"><legend>Capture quality</legend><p class="fieldset-description">Only clear, evaluated faces are saved. The camera selects the best frame from a sequence of qualifying observations and suppresses repeat captures. Live detections still show quality feedback. Earlier history stays available until you delete it or it expires.</p><div id="capture-quality-fields" class="form-grid"></div></fieldset>
+            <fieldset class="panel settings-panel"><legend>Capture quality</legend><p class="fieldset-description">The camera compares a short burst of qualifying images and favors faces with clear detail. Raising the focus threshold can reduce blurred captures, but may also leave fewer photos in low light. Existing photos stay in history.</p><div id="capture-quality-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Capture history</legend><p class="fieldset-description">Bound the history kept on the camera. Registered references are managed separately.</p><div id="retention-fields" class="form-grid"></div></fieldset>
             <fieldset class="panel settings-panel"><legend>Events &amp; integrations</legend><p class="fieldset-description">Publish recognition decisions to camera rules and your own systems.</p><div id="integration-fields" class="form-grid"></div><div class="integration-help" id="integration-help"></div></fieldset>
             <div class="settings-actions"><p id="settings-error" class="form-error" role="alert" hidden></p><button class="button secondary" id="discard-settings" type="button" disabled>Discard changes</button><button class="button primary" id="save-settings" type="submit" disabled><svg><use href="#i-check"/></svg>Save settings</button></div>

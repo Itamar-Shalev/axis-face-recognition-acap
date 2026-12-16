@@ -192,15 +192,28 @@ test('a duplicate warning is not an automatic retry and other failures are never
   assert.equal(count, 1);
 });
 
-test('stale v0.4 UI never submits a preview to the older unconditional replace endpoint', async () => {
-  const calls = [];
-  const h = harness(async (op) => { calls.push(op); return {version: '0.3.0'}; });
-  await h.gallery.openBackup(new Blob([JSON.stringify(gallery)]));
-  const dialog = h.nodes.find((el) => el.tagName === 'dialog' && el.open);
-  assert.ok(dialog);
-  await dialog.children[1].fire('submit');
-  assert.deepEqual(calls, ['state']);
-  const error = dialog.children[1].children[1];
-  assert.equal(error.hidden, false);
-  assert.match(error.textContent, /version differ/);
+for (const version of ['0.3.0', '0.4.0']) {
+  test('restore preview requires matching camera version when connected to ' + version, async () => {
+    const calls = [];
+    const h = harness(async (op) => { calls.push(op); return {version}; });
+    await h.gallery.openBackup(new Blob([JSON.stringify(gallery)]));
+    const dialog = h.nodes.find((el) => el.tagName === 'dialog' && el.open);
+    assert.ok(dialog);
+    await dialog.children[1].fire('submit');
+    assert.deepEqual(calls, ['state']);
+    const error = dialog.children[1].children[1];
+    assert.equal(error.hidden, false);
+    assert.match(error.textContent, /version differ/);
+  });
+}
+
+test('capture CSV preserves focus and crop dimensions without inventing scores for legacy images', async () => {
+  const csv = await formats.historyCsv([
+    {id:'current', quality:{focus:0, crop_width:304, crop_height:380}},
+    {id:'legacy', quality:{blur:93}}
+  ]).text();
+  const [header, current, legacy] = csv.split('\r\n');
+  assert.match(header, /,focus,crop_width,crop_height$/);
+  assert.match(current, /,"0","304","380"$/);
+  assert.match(legacy, /,"","",""$/);
 });

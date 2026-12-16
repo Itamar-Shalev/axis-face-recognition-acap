@@ -11,7 +11,7 @@
     profileWorking: false, profileDirty: false, photoGeneration: 0, photoUpload: null,
     groupEditId: null, groupsWorking: false,
     savedSettings: {}, frameLoading: false, requestedFrame: null,
-    displayedSeq: null, frameUrl: null, frameGeneration: 0, frameController: null, lastFrameReceived: 0,
+    displayedSeq: null, frameUrl: null, frameGeneration: 0, frameController: null, frameExpires: 0, frameWarmup: false,
     lastReceived: 0, renderKeys: {}, confirmAction: null,
     mqtt: {working: false, connection: null, clientState: null, clientCheckedAt: null, config: null, configCheckedAt: null, clientVersion: null, eventVersion: null, error: ''},
   };
@@ -39,11 +39,12 @@
     ['recognition-fields', 'min_face_pixels', 'Minimum face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels. Small faces lose useful detail.'],
     ['recognition-fields', 'min_eye_distance', 'Minimum eye spacing', 'number', 8, 160, 1, 'Minimum distance between detected eyes in analysis-image pixels.'],
     ['recognition-fields', 'min_blur', 'Minimum sharpness', 'number', 0, 1000, 1, 'Laplacian variance on a normalized 128 px grayscale face. Higher is sharper; this value is not a percentage.'],
+    ['capture-quality-fields', 'capture_min_focus', 'Minimum capture focus', 'number', 0, 100, 1, 'Focus scores range from 0 to 100 and account for image noise. Start at 55. Increase it to reject more blur, or use 0 to disable this filter.'],
     ['capture-quality-fields', 'capture_min_detection_score', 'Capture detection score', 'number', 0.5, 0.99, 0.01, 'Minimum detector score for saved history. A higher value saves fewer uncertain detections. Recognition quality checks must also pass.'],
     ['capture-quality-fields', 'capture_min_face_pixels', 'Capture face size', 'number', 40, 400, 1, 'Minimum face size in analysis-image pixels for a saved capture. Larger faces retain more detail.'],
     ['capture-quality-fields', 'capture_min_eye_distance', 'Capture eye spacing', 'number', 8, 160, 1, 'Minimum distance between the eyes in analysis-image pixels. Helps exclude distant or heavily turned faces.'],
     ['capture-quality-fields', 'capture_min_sharpness', 'Capture sharpness', 'number', 0, 1000, 1, 'Minimum sharpness for saved history. Higher values reject more blurred images; this is a sharpness measure, not a percentage.'],
-    ['capture-quality-fields', 'capture_confirm_frames', 'Clear observations before saving', 'number', 1, 10, 1, 'The best frame from this many consecutive qualifying observations is selected for the capture.'],
+    ['capture-quality-fields', 'capture_confirm_frames', 'Clear observations before saving', 'number', 1, 10, 1, 'The camera favors the sharpest usable face in the burst. A larger count requires the face to stay visible longer.'],
     ['capture-quality-fields', 'capture_duplicate_seconds', 'Repeat capture cooldown', 'number', 0, 3600, 1, 'Minimum seconds between similar saved faces, including after brief tracking interruptions. Different people can still be saved. Set 0 to turn off this extra suppression.'],
     ['retention-fields', 'capture_interval_seconds', 'Capture interval per track', 'number', 2, 3600, 1, 'Minimum seconds between saved captures of the same tracked face.'],
     ['retention-fields', 'retention_days', 'Keep capture history for', 'number', 1, 90, 1, 'Maximum age in days. The oldest captures may be removed sooner when a capacity limit is reached.'],
@@ -316,7 +317,7 @@
           const canMeasure = transport === 'mjpeg' || !!this.video.requestVideoFrameCallback;
           const fps = canMeasure ? Math.max(0, this.frames - this.measuredFrames) * 1000 / (now - this.measuredAt) : null;
           this.measuredFrames = this.frames; this.measuredAt = now;
-          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), previewText('Waiting for the camera video to resume.', 'ממתין לחידוש השידור.'));
+          this.update(now - this.lastFrameAt > 2000 ? 'buffering' : 'live', this.detail(fps), previewText('Waiting for the camera video to resume.', 'ממתין לחידוש השידור.'), fps);
         }
       }, 1000);
       if (transport === 'h264') this.h264(generation); else this.mjpeg(generation);
@@ -414,8 +415,17 @@
   }
   // END PREVIEW TRANSPORT
 
-  const cameraPreview = new CameraPreview($('native-video'), $('live-image'), (status, detail, message) => {
+  function showVideoSpeed(fps, detail) {
+    $('metric-video-fps').textContent = Number.isFinite(fps) ? fps.toFixed(1) : '—';
+    $('metric-video-detail').textContent = detail;
+  }
+
+  const cameraPreview = new CameraPreview($('native-video'), $('live-image'), (status, detail, message, fps) => {
     if (isAnalysisView()) return;
+    const transport = cameraPreview.transport === 'h264' ? previewText('H.264 displayed', 'תצוגת H.264') : previewText('MJPEG decoded', 'פענוח MJPEG');
+    showVideoSpeed(status === 'live' ? fps : null, status === 'live' ?
+      (fps === null ? previewText('Rate unavailable', 'הקצב אינו זמין') : transport) :
+      previewText('Waiting for video', 'בהמתנה לווידאו'));
     $('stream-status').textContent = previewText(
       {connecting: 'CONNECTING', live: 'LIVE VIDEO', buffering: 'BUFFERING', offline: 'RETRYING'}[status],
       {connecting: 'מתחבר', live: 'שידור חי', buffering: 'טוען וידאו', offline: 'מנסה שוב'}[status]);
@@ -433,6 +443,7 @@
 
   function cancelAnalysisFrame() {
     state.frameGeneration += 1; state.requestedFrame = null; state.displayedSeq = null;
+    state.frameExpires = 0; state.frameWarmup = false;
     if (state.frameController) state.frameController.abort();
     state.frameController = null;
     if (state.frameUrl) URL.revokeObjectURL(state.frameUrl); state.frameUrl = null;
@@ -447,6 +458,7 @@
     if (restart || !enabled || !analysis) cancelAnalysisFrame();
     if (restart || !enabled || (analysis && cameraPreview.active)) cameraPreview.stop();
     if (!enabled) {
+      showVideoSpeed(null, previewText('Video paused', 'הווידאו מושהה'));
       $('live-image').hidden = true; $('video-empty').hidden = false;
       $('stream-status').textContent = $('pause-preview').checked ? previewText('PREVIEW PAUSED', 'התצוגה מושהית') : previewText('PREVIEW STOPPED', 'התצוגה הופסקה');
       $('stream-status').className = 'tiny-badge';
@@ -457,7 +469,12 @@
     }
     if (restart || (!state.frameUrl && !cameraPreview.active)) $('video-stage').style.aspectRatio = '16 / 9';
     if (analysis) {
-      $('preview-help').textContent = previewText('This view pairs each analysis image with its own boxes. Its update rate is limited by inference and the application’s status polling.', 'כל תמונה מוצגת עם המסגרות שלה. התצוגה מתעדכנת לפי קצב הניתוח והתקשורת עם המצלמה.');
+      showVideoSpeed(null, previewText('Analyzed frames', 'תמונות מנותחות'));
+      $('preview-help').textContent = previewText('This view requests JPEGs with matching boxes. Switch to smooth video to stop requesting JPEGs and free processing time.', 'בתצוגה זו המצלמה מקודדת תמונות JPEG עם מסגרות תואמות. מעבר לווידאו רציף מפסיק את בקשות הקידוד ומפנה זמן עיבוד.');
+      if (!state.frameUrl) {
+        $('live-face-list').replaceChildren();
+        $('frame-timestamp').textContent = previewText('Waiting for analysis', 'ממתין לניתוח');
+      }
       $('preview-detail').textContent = previewText('Analyzed images · exact frame and detection boxes · not the smooth camera stream', 'תמונות מנותחות עם מסגרות תואמות');
       $('stream-status').textContent = previewText('WAITING FOR ANALYSIS', 'ממתין לניתוח'); $('stream-status').className = 'tiny-badge';
       $('video-empty').hidden = !!state.frameUrl;
@@ -468,6 +485,7 @@
       $('preview-help').textContent = previewText('Video runs independently of recognition. Any boxes drawn by the camera update at analysis speed. Select Analyzed frames + boxes to inspect the exact frame behind a result.', 'הווידאו והזיהוי פועלים בקצב נפרד. לבדיקת תוצאה בתמונה המקורית עם מסגרות תואמות, בחרו בתצוגת תמונות מנותחות.');
       if (state.previewDiscovering) {
         $('video-empty').hidden = false;
+        showVideoSpeed(null, previewText('Waiting for video', 'בהמתנה לווידאו'));
         $('video-empty-title').textContent = previewText('Reading camera capabilities', 'בדיקת יכולות המצלמה');
         $('preview-detail').textContent = previewText('Looking up supported video resolutions.', 'איתור רזולוציות הווידאו הנתמכות.');
         return;
@@ -849,6 +867,8 @@
       for (const id of ['acceleration-badge', 'live-acceleration-badge']) {
         $(id).textContent = 'Status unavailable'; $(id).className = 'acceleration-badge muted';
       }
+      $('metric-fps').textContent = '—';
+      $('metric-inference').textContent = localText('Analysis unavailable', 'ניתוח לא זמין');
       $('face-overlays').replaceChildren();
       $('live-face-list').replaceChildren(node('span', 'muted small', 'Analysis is unavailable. Camera video has its own connection.'));
       $('frame-timestamp').textContent = 'Analysis unavailable';
@@ -918,15 +938,18 @@
     $('metric-known').textContent = integer(snapshot.faces.filter((face) => face.state === 'recognized').length);
     $('metric-unknown').textContent = integer(snapshot.faces.filter((face) => face.state !== 'recognized').length);
     $('metric-frame-detail').textContent = camera.width && camera.height ? camera.width + ' × ' + camera.height + ' analysis' : 'Latest analyzed frame';
-    $('metric-fps').textContent = number(status.fps) === null ? '—' : status.fps.toFixed(1);
-    $('metric-inference').textContent = number(status.inference_ms) === null ? 'Measured on the device' : Math.round(status.inference_ms) + ' ms latest analysis';
+    const analyzing = status.running && !status.performance?.motion_paused && !(status.frame_age_seconds >= 5);
+    $('metric-fps').textContent = analyzing && number(status.fps) !== null ? status.fps.toFixed(1) : '—';
+    $('metric-inference').textContent = !analyzing ? localText('Analysis paused', 'הניתוח מושהה') : number(status.inference_ms) === null ? 'Measured on the device' : Math.round(status.inference_ms) + ' ms latest analysis';
     const performance = number(status.performance?.total_ms) !== null && status.performance.total_ms > 0 ? status.performance : {};
     const performanceDetails = [];
-    if (number(performance.requested_fps) !== null) performanceDetails.push('Target ' + performance.requested_fps + ' analysis FPS');
+    if (number(performance.requested_fps) !== null) performanceDetails.push(localText('Analysis ceiling ', 'תקרת ניתוח ') + performance.requested_fps + ' FPS');
+    if (number(performance.target_fps) !== null) performanceDetails.push(localText('Target ', 'יעד ') + performance.target_fps + ' FPS');
     if (number(performance.total_ms) !== null && number(status.fps) !== null) performanceDetails.push(status.fps.toFixed(1) + ' FPS measured');
     if (number(performance.cpu_threads) !== null) performanceDetails.push('CPU thread limit ' + performance.cpu_threads);
     if (number(performance.detector_width) !== null) performanceDetails.push('detector ' + performance.detector_width + ' px');
     for (const [key, label] of [['detector_ms', 'detection'], ['recognition_ms', 'quality + identity'], ['preview_ms', 'analysis preview'], ['total_ms', 'total']]) {
+      if (key === 'preview_ms' && performance.preview_encoded === false) { performanceDetails.push(localText('Preview encoding idle', 'קידוד התצוגה בהמתנה')); continue; }
       if (number(performance[key]) !== null) performanceDetails.push(Math.round(performance[key]) + ' ms ' + label);
     }
     if (number(performance.skipped_capture_frames) !== null) performanceDetails.push(integer(performance.skipped_capture_frames) + ' queued capture frames skipped');
@@ -951,14 +974,17 @@
     $('capture-storage').textContent = integer(total) + ' captures · ' + bytes(status.storage_bytes) + ' / ' + bytes(status.storage_limit_bytes) + ' · up to ' + snapshot.settings.retention_days + ' days';
     const policy = status.capture_policy;
     $('capture-policy-summary').hidden = !policy;
-    if (policy) $('capture-policy-summary').textContent = 'Clear captures only · Since app start: ' + integer(policy.saved) + ' saved, ' + integer(policy.quality_rejected) + ' observations rejected for quality, ' + integer(policy.duplicates_suppressed) + ' repeats suppressed. Earlier history is retained.';
+    if (policy) $('capture-policy-summary').textContent = 'Since app start · ' + integer(policy.saved) +
+      ' saved · ' + integer(policy.quality_rejected) + ' quality rejections' +
+      (Number.isFinite(policy.focus_rejected) ? ' · ' + integer(policy.focus_rejected) + ' low focus' : '') +
+      ' · ' + integer(policy.duplicates_suppressed) + ' repeats suppressed. Earlier history is retained.';
     onlineButton($('clear-captures'), !total);
     onlineButton($('clear-events'), !snapshot.events.length);
     onlineButton($('export-events'), !snapshot.events.length);
     onlineButton($('export-gallery'), !snapshot.people.length);
     onlineButton($('import-gallery'));
     updateSelection();
-    if (isAnalysisView()) { requestFrame(snapshot); updateStreamHealth(snapshot); }
+    if (isAnalysisView()) requestFrame(snapshot);
     else {
       const fresh = status.running && (number(status.frame_age_seconds) === null || status.frame_age_seconds < 5);
       if (fresh) renderOverlays(snapshot.faces, false);
@@ -969,50 +995,74 @@
     document.dispatchEvent(new CustomEvent('facelab:snapshot', {detail: snapshot}));
   }
 
-  function updateStreamHealth(snapshot) {
-    if (!isAnalysisView() || !state.connected || $('pause-preview').checked) return;
-    if (number(snapshot.status.frame_age_seconds) !== null && snapshot.status.frame_age_seconds >= 5) {
-      $('stream-status').textContent = 'STALE FRAME';
-      $('stream-status').className = 'tiny-badge offline';
-    } else if (!snapshot.status.running) {
-      $('stream-status').textContent = 'WAITING FOR ENGINE';
-      $('stream-status').className = 'tiny-badge offline';
-    } else if (state.lastFrameReceived && Date.now() - state.lastFrameReceived > 10000) {
-      $('stream-status').textContent = 'STALE FRAME';
-      $('stream-status').className = 'tiny-badge offline';
-    } else if (state.frameUrl) {
-      $('stream-status').textContent = 'LIVE';
-      $('stream-status').className = 'tiny-badge live';
-    }
+  // BEGIN ANALYSIS PREVIEW
+  function wantsAnalysisPreview() {
+    return isAnalysisView() && state.connected && !document.hidden && state.view === 'live' &&
+      !$('pause-preview').checked && !document.documentElement.classList.contains('private-mode');
+  }
+
+  // An idle camera has no synchronized JPEG yet. Asking for the latest
+  // sequence starts its encoder. Never attach live labels to an older JPEG.
+  function previewRequest(snapshot) {
+    const {status} = snapshot;
+    if (!status.running || status.frame_age_seconds >= 5 || !Number.isSafeInteger(status.frame_seq) || status.frame_seq < 1) return null;
+    const preview = Object.hasOwn(status, 'preview') ? status.preview : {...status, faces:snapshot.faces};
+    const age = preview?.frame_age_seconds ?? status.frame_age_seconds;
+    const valid = Number.isSafeInteger(preview?.frame_seq) && preview.frame_seq > 0 && preview.frame_seq <= status.frame_seq &&
+      Number.isFinite(age) && age >= 0 && age < 5 && Array.isArray(preview.faces);
+    const received = state.lastReceived || Date.now();
+    const expires = valid ? received + (5 - age) * 1000 : 0;
+    return expires > Date.now() ? {seq:preview.frame_seq, frame:preview, expires} :
+      {seq:status.frame_seq, frame:null, expires:0};
   }
 
   function requestFrame(snapshot) {
-    if (!isAnalysisView() || !state.connected || document.hidden || document.documentElement.classList.contains('private-mode') || state.view !== 'live' || $('pause-preview').checked || !snapshot.status.running) return;
-    const sequence = snapshot.status.frame_seq;
-    if (sequence === undefined || sequence === null || sequence === state.displayedSeq) return;
-    state.requestedFrame = snapshot;
+    if (!wantsAnalysisPreview()) return;
+    const request = previewRequest(snapshot);
+    if (!request || (state.frameUrl && (!request.frame || state.frameExpires <= Date.now()))) {
+      cancelAnalysisFrame();
+      $('live-face-list').replaceChildren();
+      $('frame-timestamp').textContent = '—';
+      $('stream-status').textContent = previewText('WAITING FOR ANALYSIS', 'ממתין לניתוח');
+      $('stream-status').className = 'tiny-badge';
+      $('live-image').hidden = true;
+      $('video-empty').hidden = false;
+      $('video-empty-title').textContent = previewText('Waiting for an analyzed frame', 'ממתין לתמונה מנותחת');
+      $('video-empty-description').textContent = previewText('The preview resumes automatically.', 'התצוגה תתחדש אוטומטית.');
+    }
+    if (!request) return;
+    // Each request renews the short lease, even after an encoder stall.
+    state.requestedFrame = request;
     if (!state.frameLoading) loadFrame();
   }
 
   async function loadFrame() {
-    const snapshot = state.requestedFrame;
+    const request = state.requestedFrame;
     state.requestedFrame = null;
-    if (!snapshot || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden) return;
+    if (!request || !wantsAnalysisPreview()) return;
     state.frameLoading = true;
     const generation = state.frameGeneration;
     const controller = new AbortController();
     state.frameController = controller;
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 4000);
     let objectUrl;
     try {
-      const response = await fetch(apiUrl('frame', {seq: snapshot.status.frame_seq}), {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
-      if (response.status === 404) return; // A newer inference evicted this frame; the next poll supplies its matching sequence.
+      const response = await fetch(apiUrl('frame', {seq: request.seq}), {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
+      if (generation !== state.frameGeneration || !wantsAnalysisPreview()) return;
+      if (response.status === 404 || response.status === 204 || response.status === 202) {
+        if (!state.frameWarmup && !state.frameUrl) {
+          state.frameWarmup = true;
+          schedulePoll(250);
+        }
+        return;
+      }
       if (!response.ok) throw new Error('Frame HTTP ' + response.status);
+      if (!request.frame || request.seq === state.displayedSeq || request.expires <= Date.now()) return;
       objectUrl = URL.createObjectURL(await response.blob());
       const decoded = new Image();
       decoded.src = objectUrl;
       await decoded.decode();
-      if (generation !== state.frameGeneration || !isAnalysisView() || state.view !== 'live' || $('pause-preview').checked || document.hidden || !state.connected) return;
+      if (generation !== state.frameGeneration || !wantsAnalysisPreview() || request.expires <= Date.now()) return;
       const previous = state.frameUrl;
       state.frameUrl = objectUrl;
       objectUrl = null;
@@ -1021,16 +1071,16 @@
       $('video-empty').hidden = true;
       if (decoded.naturalWidth && decoded.naturalHeight) $('video-stage').style.aspectRatio = decoded.naturalWidth + ' / ' + decoded.naturalHeight;
       $('preview-detail').textContent = previewText('Analyzed frame · ', 'תמונה מנותחת · ') + previewSize(decoded.naturalWidth + 'x' + decoded.naturalHeight) + previewText(' preview · synchronized results', ' בתצוגה · תוצאות מסונכרנות');
-      state.displayedSeq = snapshot.status.frame_seq;
-      state.lastFrameReceived = Date.now();
-      renderOverlays(snapshot.faces);
-      $('frame-timestamp').textContent = previewText('Frame ', 'תמונה ') + time(snapshot.status.frame_at);
-      $('stream-status').textContent = 'LIVE';
+      state.displayedSeq = request.seq;
+      state.frameExpires = request.expires; state.frameWarmup = false;
+      renderOverlays(request.frame.faces);
+      $('frame-timestamp').textContent = previewText('Frame ', 'תמונה ') + time(request.frame.frame_at);
+      $('stream-status').textContent = previewText('LIVE', 'שידור חי');
       $('stream-status').className = 'tiny-badge live';
       if (previous) URL.revokeObjectURL(previous);
     } catch (_) {
-      if (generation === state.frameGeneration && isAnalysisView() && state.connected && !$('pause-preview').checked) {
-        $('stream-status').textContent = 'RETRYING';
+      if (generation === state.frameGeneration && wantsAnalysisPreview()) {
+        $('stream-status').textContent = previewText('RETRYING', 'מנסה שוב');
         $('stream-status').className = 'tiny-badge offline';
         if (!state.frameUrl) {
           $('video-empty-title').textContent = previewText('Waiting for a camera frame', 'ממתין לתמונה מהמצלמה');
@@ -1042,8 +1092,14 @@
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       if (state.frameController === controller) state.frameController = null;
       state.frameLoading = false;
-      if (state.requestedFrame && state.requestedFrame.status.frame_seq !== state.displayedSeq) loadFrame();
+      if (state.requestedFrame) loadFrame();
     }
+  }
+  // END ANALYSIS PREVIEW
+
+  function focusText(quality) {
+    return Number.isFinite(quality?.focus) && quality.focus >= 0 && quality.focus <= 100 ?
+      localText('Focus ', 'מיקוד ') + Math.round(quality.focus) + '/100' : '';
   }
 
   function renderOverlays(faces, withBoxes = true) {
@@ -1066,6 +1122,8 @@
       const label = node('div', 'live-face-result');
       const metrics = [previewText('Detection ', 'איתור ') + score(face.detection_score), previewText('Similarity ', 'דמיון ') + score(face.similarity)];
       if (number(face.quality?.score) !== null) metrics.push(previewText('Quality ', 'איכות ') + integer(face.quality.score) + '/100');
+      if (focusText(face.quality)) metrics.push(focusText(face.quality));
+      if (face.quality?.capture_reasons?.includes('low_focus')) metrics.push(localText('Skipped for blur', 'דילוג עקב טשטוש'));
       if (face.state === 'pending' && face.required_frames) metrics.push(previewText('Confirmation ', 'אימות ') + integer(face.confirmation_frames) + '/' + integer(face.required_frames));
       if (face.zone) metrics.push(previewText('Zone ', 'אזור ') + face.zone);
       label.append(node('span', 'legend-dot ' + faceClass(face)), node('strong', '', faceLabel(face)), node('span', 'muted', metrics.join(' · ')));
@@ -1088,7 +1146,7 @@
       button.dataset.focusKey = 'recent-' + capture.id;
       button.append(image('capture', capture.id, 'Face captured ' + time(capture.timestamp)));
       const detail = node('span', 'recent-capture-detail');
-      detail.append(node('strong', '', faceLabel(capture)), node('span', '', 'Similarity ' + score(capture.similarity)), node('small', '', time(capture.timestamp)));
+      detail.append(node('strong', '', faceLabel(capture)), node('span', '', [localText('Similarity ', 'דמיון ') + score(capture.similarity), focusText(capture.quality)].filter(Boolean).join(' · ')), node('small', '', time(capture.timestamp)));
       button.append(detail, icon('arrow'));
       button.addEventListener('click', () => openEnrollment([capture.id]));
       fragment.append(button);
@@ -1129,8 +1187,18 @@
       }
       body.append(scores);
       const quality = capture.quality || {};
-      const qualityText = !eligible(capture) ? enrollmentReasons(capture).join(' ') : number(quality.face_width) !== null ? Math.round(quality.face_width) + t(' px face · Sharpness ', ' פיקסלים · חדות ') + (number(quality.blur) === null ? '—' : Math.round(quality.blur)) : 'Available for enrollment';
-      body.append(node('p', 'capture-quality', qualityText));
+      const details = node('p', 'capture-quality');
+      if (!eligible(capture)) details.textContent = enrollmentReasons(capture).join(' ');
+      else {
+        const focus = focusText(quality);
+        const dims = quality.crop_width > 0 && quality.crop_height > 0 ?
+          previewSize(quality.crop_width + 'x' + quality.crop_height) + ' px' :
+          number(quality.face_width) !== null ? Math.round(quality.face_width) + t(' px face', ' פיקסלים') : '';
+        if (focus) details.append(node('span', 'capture-focus', focus), node('br'));
+        if (dims) details.append(node('span', '', dims));
+        if (number(quality.blur) !== null) details.append(node('span', '', (dims ? ' · ' : '') + t('Sharpness ', 'חדות ') + Math.round(quality.blur)));
+      }
+      body.append(details);
       const actions = node('div', 'capture-actions');
       const register = onlineButton(node('button', 'button secondary', t('Register face', 'רישום פנים')), !eligible(capture)); register.type = 'button';
       register.dataset.focusKey = 'register-' + capture.id;
@@ -1331,11 +1399,12 @@
   async function saveSettings(event) {
     event.preventDefault();
     if (!$('settings-form').reportValidity()) return;
+    // busy() locks the form, so capture which fields the camera supports first.
+    const enabled = fieldDefinitions.filter(([, key]) => !$('setting-' + key).disabled);
     await busy($('save-settings'), async () => {
       const payload = {};
-      for (const [, key, , type] of fieldDefinitions) {
+      for (const [, key, , type] of enabled) {
         const input = $('setting-' + key);
-        if (input.disabled) continue;
         const value = readSettingValue(key, type, input);
         if (value !== state.savedSettings[key]) payload[key] = value;
       }

@@ -25,16 +25,21 @@ function harness() {
     append(...children) { this.children.push(...children); }
     addEventListener(name, callback) { this.events.set(name, callback); }
     reportValidity() { return true; }
+    setAttribute() {}
+    removeAttribute() {}
+    closest() { return $('settings-form'); }
+    querySelectorAll() { return [...elements.values()].filter((el) => el.id.startsWith('setting-')); }
   }
   const $ = (id) => { if (!elements.has(id)) { const el = new Element(); el.id = id; } return elements.get(id); };
   const state = {savedSettings: {}, connected: true, settingsDirty: false, renderKeys: {}};
   const context = vm.createContext({
     $, state, Number, String,
     node(tag, className, text) { const el = new Element(tag); el.className = className || ''; el.textContent = text ?? ''; return el; },
-    setError(id, message) { $(id).textContent = message; }, syncButtons() {}, requestRefresh() {}, toast() {},
-    async busy(button, action) { try { await action(); } catch (error) { errors.push(error.message); } },
+    setError(id, message) { $(id).textContent = message; if (message) errors.push(message); }, syncButtons() {}, requestRefresh() {}, toast() {},
     async api(op, payload) { requests.push({op, payload: JSON.parse(JSON.stringify(payload))}); return {ok: true}; },
   });
+  // Exercise the real form lock. It disables every input while the save runs.
+  vm.runInContext(source.slice(source.indexOf('  async function busy('), source.indexOf('  function emptyState(')), context);
   const definitionStart = source.indexOf('const fieldDefinitions =');
   const definitionEnd = source.indexOf('\n  ];', definitionStart) + '\n  ];'.length;
   vm.runInContext(source.slice(definitionStart, definitionEnd) + '\n' + section('ACCELERATION STATUS') + '\n' + section('SETTINGS CONTROLS') + '\nglobalThis.gui = {accelerationPresentation,renderAcceleration,readSettingValue,buildSettings,fillSettings,saveSettings,updateBackendHint,fieldDefinitions};', context);
@@ -152,4 +157,24 @@ test('4K and adaptive profile values are saved as strings with typed numeric and
     capture_resolution: '3840x2160', performance_profile: 'quality', lighting_mode: 'ir',
     min_quality_score: 77, analysis_fps: 30, save_captures: true,
   });
+});
+
+test('form lock preserves focus 0 as an intentional choice and skips unsupported focus controls', async () => {
+  const h = harness();
+  const input = h.$('setting-capture_min_focus');
+  assert.deepEqual([input.min, input.max, input.step].map(Number), [0, 100, 1]);
+  h.gui.fillSettings({...h.settings, capture_min_focus: 55});
+  input.value = '0';
+  h.$('setting-min_quality_score').value = '68';
+  await h.gui.saveSettings({preventDefault() {}});
+  assert.deepEqual(h.requests[0].payload, {capture_min_focus: 0, min_quality_score: 68});
+  assert.equal(input.disabled, false);
+  const legacy = {...h.settings};
+  delete legacy.capture_min_focus;
+  h.gui.fillSettings(legacy);
+  input.value = '90';
+  h.$('setting-analysis_fps').value = '15';
+  await h.gui.saveSettings({preventDefault() {}});
+  assert.deepEqual(h.requests[1].payload, {analysis_fps: 15});
+  assert.equal(input.disabled, true);
 });

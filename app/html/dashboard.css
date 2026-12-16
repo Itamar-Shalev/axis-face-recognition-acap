@@ -35,6 +35,21 @@ html[dir="rtl"] { --font:Arial,"Segoe UI",sans-serif; }
 .metric .legend-dot.known { box-shadow:0 0 0 4px #61d4a014; }
 .metric .legend-dot.unknown { box-shadow:0 0 0 4px #f1ae5814; }
 #metric-fps { color:#b8dbfb; }
+#metric-video-fps { color:var(--green); }
+.metrics-grid { grid-template-columns:repeat(5,minmax(0,1fr)); }
+.metric-foot { overflow-wrap:anywhere; }
+@media(max-width:1199px) {
+  .metrics-grid { grid-template-columns:repeat(6,minmax(0,1fr)); }
+  .metrics-grid .metric { grid-column:span 2; }
+  .metrics-grid .metric:nth-last-child(-n+2) { grid-column:span 3; }
+}
+@media(max-width:495px) {
+  .metrics-grid .metric:first-child { grid-column:span 6; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .metrics-grid .metric:first-child .metric-foot { margin-inline-start:auto; }
+  .metrics-grid .metric:first-child > div { margin:0; }
+  .metrics-grid .metric:first-child strong { font-size:18px; }
+  .metrics-grid .metric { grid-column:span 3; }
+}
 .acceleration-strip { background:transparent; }
 .acceleration-strip > div > span { font-size:11px; }
 .panel-heading { flex-wrap:wrap; }
@@ -48,8 +63,11 @@ html[dir="rtl"] { --font:Arial,"Segoe UI",sans-serif; }
 .settings-panel .fieldset-description { font-size:12px; }
 .checkbox-field input { flex-shrink:0; }
 .people-grid,.capture-grid { align-items:start; }
-.capture-card .thumb-wrap { width:100%; height:auto; aspect-ratio:1; }
-.capture-card .thumb-wrap > img { min-height:0; }
+.capture-card .thumb-wrap { width:100%; height:auto; aspect-ratio:4/5; }
+.capture-card .thumb-wrap > img { min-height:0; min-width:0; }
+.capture-card .thumb-wrap > img,.recent-capture > img,.enroll-preview img { object-fit:scale-down; }
+.capture-focus { color:#b8dbfb; font-weight:550; }
+#diag-budget.over-budget { color:var(--orange); }
 .events-table :is(th,td) { text-align:start; }
 :where(.button,.text-link,.nav-link,.icon-button):focus-visible { outline-offset:2px; }
 #privacy-notice { display:none; gap:14px; align-items:center; padding:15px 18px; border:1px solid #375675; color:#badbf9; border-radius:var(--radius); background:#142534; }

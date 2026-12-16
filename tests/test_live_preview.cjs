@@ -119,6 +119,7 @@ test('H264 uses same-origin camera video; LIVE requires an observed displayed fr
   for (let i = 0; i < 24; i += 1) h.frame();
   h.tick();
   assert.match(h.updates.at(-1)[1], /25\.0 FPS displayed/);
+  assert.equal(h.updates.at(-1)[3], 25);
   h.preview.stop();
   assert.equal(h.preview.active, false);
   assert.equal(h.video.src, undefined);
@@ -152,6 +153,7 @@ test('browsers without video frame callbacks never label the requested FPS as me
   assert.equal(h.updates.at(-1)[0], 'live');
   assert.match(h.updates.at(-1)[1], /25 FPS requested/);
   assert.match(h.updates.at(-1)[1], /displayed FPS unavailable/);
+  assert.equal(h.updates.at(-1)[3], null);
   assert.doesNotMatch(h.updates.at(-1)[1], /25(?:\.0)? FPS displayed/);
   h.preview.stop();
 });
@@ -297,4 +299,81 @@ test('4K MJPEG permits split high-resolution images with a separate 8 MiB bound'
 test('drawing in reverse or outside the image yields normalized, bounded regions', () => {
   assert.deepEqual({...drawnZone({x: 0.92, y: 0.8}, {x: 0.2, y: 0.1})}, {x: 0.2, y: 0.1, w: 0.72, h: 0.7});
   assert.deepEqual({...drawnZone({x: 0.5, y: 0.5}, {x: 1.2, y: -0.2})}, {x: 0.5, y: 0, w: 0.5, h: 0.5});
+});
+
+// Run the on-demand synchronized JPEG path independently of camera video.
+function analysisHarness() {
+  const requests = [], rendered = [], polls = [], dom = {}, responses = [];
+  const $ = id => dom[id] ??= {hidden:false, style:{}, replaceChildren() { this.cleared = true; }};
+  const state = {view:'live', connected:true, frameGeneration:0, frameLoading:false, lastReceived:Date.now()};
+  const document = {hidden:false, documentElement:{classList:{contains:() => !!state.private}}};
+  const context = vm.createContext({
+    $, state, document, AbortController, clearTimeout, setTimeout, URL,
+    isAnalysisView:() => !state.native, time:t => t, previewText:en => en, previewSize:s => s,
+    apiUrl:(op, {seq}) => seq, schedulePoll:delay => polls.push(delay),
+    Image:class { async decode() { this.naturalWidth = 1280; this.naturalHeight = 720; } },
+    renderOverlays:faces => rendered.push(faces),
+    async fetch(seq) {
+      requests.push(seq);
+      const status = await (responses.shift() ?? 200);
+      return {status, ok:status === 200, blob:async () => new Blob([jpeg])};
+    }
+  });
+  const cancel = source.slice(source.indexOf('  function cancelAnalysisFrame('), source.indexOf('  function syncPreview('));
+  const frames = source.slice(source.indexOf('// BEGIN ANALYSIS PREVIEW'), source.indexOf('// END ANALYSIS PREVIEW'));
+  vm.runInContext(cancel + frames + '\nglobalThis.gui = {requestFrame, cancelAnalysisFrame};', context);
+  const snapshot = (preview = null) => ({faces:['current'], status:{running:true, frame_seq:81, frame_age_seconds:.05, preview}});
+  const request = async (sample) => {
+    context.gui.requestFrame(sample);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return {requests, rendered, polls, responses, $, state, document, request, snapshot, cancel:context.gui.cancelAnalysisFrame};
+}
+
+test('cold preview arms quietly, then renders matching JPEG labels and renews a stalled lease', async () => {
+  const h = analysisHarness();
+  h.responses.push(404, 404);
+  await h.request(h.snapshot());
+  await h.request(h.snapshot());
+  assert.deepEqual(h.requests, [81, 81]);
+  assert.deepEqual(h.polls, [250]);
+  assert.equal(h.rendered.length, 0);
+  assert.notEqual(h.$('stream-status').textContent, 'RETRYING');
+  const preview = {frame_seq:79, frame_age_seconds:.25, frame_at:'12:43', faces:['matched']};
+  await h.request(h.snapshot(preview));
+  await h.request(h.snapshot(preview));
+  assert.deepEqual(h.requests, [81, 81, 79, 79]);
+  assert.deepEqual(h.rendered, [['matched']]);
+  assert.equal(h.state.displayedSeq, 79);
+  assert.equal(h.$('frame-timestamp').textContent, 'Frame 12:43');
+  assert.match(h.$('preview-detail').textContent, /1280x720/);
+  h.responses.push(404);
+  await h.request(h.snapshot({...preview, frame_age_seconds:6}));
+  assert.equal(h.requests.at(-1), 81);
+  assert.equal(h.state.frameUrl, null);
+  assert.equal(h.$('live-image').hidden, true);
+  assert.equal(h.$('face-overlays').cleared, true);
+  assert.equal(h.$('live-face-list').cleared, true);
+});
+
+test('native, paused, private and hidden views keep the synchronized preview encoder idle', async () => {
+  const h = analysisHarness();
+  const sample = h.snapshot({frame_seq:79, frame_age_seconds:.25, frame_at:'12:43', faces:['matched']});
+  for (const [obj, key] of [[h.state, 'native'], [h.state, 'private'], [h.document, 'hidden'], [h.$('pause-preview'), 'checked']]) {
+    obj[key] = true;
+    await h.request(sample);
+    obj[key] = false;
+  }
+  h.state.view = 'diagnostics';
+  await h.request(sample);
+  assert.equal(h.requests.length, 0);
+  h.state.view = 'live';
+  let resolve;
+  h.responses.push(new Promise(done => { resolve = done; }));
+  await h.request(sample);
+  h.cancel();
+  resolve(200);
+  await new Promise(done => setImmediate(done));
+  assert.equal(h.rendered.length, 0);
+  assert.equal(h.state.frameLoading, false);
 });

@@ -24,6 +24,11 @@
   catch { /* Storage is optional on embedded camera pages. */ }
 
   const labels = new Map(Object.entries({
+    'Video speed': 'קצב וידאו', 'Waiting for video': 'בהמתנה לווידאו',
+    'Pixel conversion': 'המרת פיקסלים', 'VDO copy in parallel': 'העתקת VDO במקביל',
+    'Source preparation': 'הכנת תמונת המקור', 'Time per frame at target FPS': 'זמן לתמונה בקצב היעד',
+    'Rejected for low focus': 'נפסלו עקב מיקוד נמוך',
+    'Source preparation measures pixel conversion separately. VDO copies run in parallel. Compare the total frame time with the time available at the target rate.': 'זמן הכנת תמונת המקור נמדד בנפרד וכולל את המרת הפיקסלים. העתקת VDO מתבצעת במקביל. השוו את זמן העיבוד הכולל לזמן הזמין לתמונה בקצב היעד.',
     'Application navigation': 'ניווט באפליקציה', 'Skip to content': 'דילוג לתוכן',
     'Sections': 'עמודים', 'Live overview': 'שידור חי', 'Face captures': 'תמונות פנים',
     'People': 'אנשים', 'Registered people': 'אנשים רשומים', 'Events': 'אירועים',
@@ -107,7 +112,7 @@
     'DLPU acceleration applies to face detection. Identity comparison uses SFace on the CPU, preserving compatibility with registered people. The processor status above reports what is actually running.': 'האצת DLPU משמשת לאיתור פנים. השוואת הזהות מתבצעת עם SFace במעבד לשמירת התאימות למאגר. למעלה מוצג מצב המעבדים בפועל.',
     'Recognition': 'זיהוי פנים', 'Control which faces qualify and when an identity is accepted.': 'קביעת תנאי האיכות והספים לקבלת זיהוי.',
     'Capture quality': 'איכות התמונה',
-    'Only clear, evaluated faces are saved. The camera selects the best frame from a sequence of qualifying observations and suppresses repeat captures. Live detections still show quality feedback. Earlier history stays available until you delete it or it expires.': 'המצלמה בוחרת את התמונה הטובה ביותר מרצף תמונות שעברו בדיקת איכות ומסננת כפילויות. בתצוגה החיה מופיע משוב איכות. ההיסטוריה זמינה עד למחיקה או עד תום תקופת השמירה.',
+    'The camera compares a short burst of qualifying images and favors faces with clear detail. Raising the focus threshold can reduce blurred captures, but may also leave fewer photos in low light. Existing photos stay in history.': 'המצלמה משווה רצף קצר של תמונות שעברו את בדיקות האיכות ומעדיפה תמונות שבהן פרטי הפנים ברורים. העלאת סף המיקוד עשויה לצמצם את הטשטוש וגם להפחית את מספר התמונות שיישמרו בתאורה חלשה. תמונות קודמות נשארות בהיסטוריה.',
     'Capture history': 'היסטוריית תמונות', 'Bound the history kept on the camera. Registered references are managed separately.': 'קביעת מגבלות השמירה במצלמה. תמונות ייחוס מנוהלות בנפרד.',
     'Events & integrations': 'אירועים וחיבורים', 'Publish recognition decisions to camera rules and your own systems.': 'שליחת תוצאות הזיהוי לכללי המצלמה ולמערכות חיצוניות.',
     'Discard changes': 'ביטול שינויים', 'Save settings': 'שמירת הגדרות',
@@ -172,7 +177,8 @@
     capture_min_face_pixels: ['גודל פנים לשמירה', 'גודל מזערי בפיקסלים לשמירת התמונה. פנים גדולות יותר שומרות על פרטים רבים יותר.'],
     capture_min_eye_distance: ['מרחק עיניים לשמירה', 'מרחק מזערי בפיקסלים בין העיניים. מסייע בסינון פנים רחוקות או מוטות.'],
     capture_min_sharpness: ['חדות לשמירה', 'סף חדות לשמירה בהיסטוריה. העלאת הערך תסנן תמונות מטושטשות יותר.'],
-    capture_confirm_frames: ['תמונות ברורות לפני שמירה', 'התמונה הטובה ביותר ברצף זה תישמר.'],
+    capture_min_focus: ['סף מיקוד לשמירה', 'ציון המיקוד נע בין 0 ל־100 ומתחשב ברעש בתמונה. מומלץ להתחיל ב־55. העלו את הסף לסינון תמונות מטושטשות יותר או בחרו 0 לכיבוי מסנן זה.'],
+    capture_confirm_frames: ['תמונות ברורות לפני שמירה', 'המצלמה מעדיפה את התמונה החדה ביותר ברצף. ככל שהמספר גבוה יותר, הפנים צריכות להישאר גלויות זמן רב יותר.'],
     capture_duplicate_seconds: ['השהיה בין תמונות דומות', 'זמן מזערי בשניות בין שמירות של תמונות דומות. ערך 0 מבטל את הסינון הנוסף.'],
     capture_interval_seconds: ['מרווח שמירה במסלול מעקב', 'זמן מזערי בשניות בין שמירות של אותו אדם במהלך המעקב.'],
     retention_days: ['משך שמירת ההיסטוריה', 'גיל מרבי בימים. תמונות ישנות עשויות להימחק מוקדם יותר כאשר מגיעים למגבלת האחסון.'],
@@ -286,7 +292,9 @@
       storage.textContent = storage.textContent.replace(' captures', ' תמונות').replace('up to ', 'עד ').replace(' days', ' ימים');
       const policy = status.capture_policy;
       if (policy) $('capture-policy-summary').textContent = 'מתחילת ההפעלה נשמרו ' + format(policy.saved) +
-        ' תמונות, ' + format(policy.quality_rejected) + ' תצפיות נפסלו בבדיקת האיכות וסוננו ' +
+        ' תמונות · ' + format(policy.quality_rejected) + ' תצפיות נפסלו בבדיקת האיכות' +
+        (Number.isFinite(policy.focus_rejected) ? ' · ' + format(policy.focus_rejected) + ' נפסלו עקב מיקוד נמוך' : '') +
+        ' · סוננו ' +
         format(policy.duplicates_suppressed) + ' כפילויות. ההיסטוריה הקודמת נשמרת.';
       if (settings.save_captures === false) $('capture-policy-summary').textContent = 'שמירת תמונות חדשות כבויה. ההיסטוריה הקודמת נשמרת.';
       $('metric-inference').textContent = $('metric-inference').textContent.replace(/ ms latest analysis$/, ' מ״ש בניתוח האחרון');
@@ -356,7 +364,13 @@
       latency:measured ? metric(perf.total_ms) : null,
       detector:measured ? metric(perf.detector_ms) : null,
       comparison:measured ? metric(perf.recognition_ms) : null,
-      encoding:measured ? metric(perf.preview_ms) : null,
+      encoding:measured && perf.preview_encoded !== false ? metric(perf.preview_ms) : null,
+      previewEncoded:measured && typeof perf.preview_encoded === 'boolean' ? perf.preview_encoded : null,
+      sparseNv12:measured && typeof perf.sparse_nv12 === 'boolean' ? perf.sparse_nv12 : null,
+      sourceTime:measured ? metric(perf.source_ms) : null,
+      copyTime:measured ? metric(perf.capture_copy_ms) : null,
+      budget:measured && metric(perf.target_fps) > 0 ? 1000 / perf.target_fps : null,
+      focusRejected:metric(status.capture_policy?.focus_rejected),
       cpu:metric(status.process_cpu_percent), rss:metric(status.process_rss_bytes),
       skipped:metric(perf.skipped_capture_frames)
     };
@@ -381,6 +395,8 @@
     if (!(frames > 0 && elapsed > 0)) return null;
     const distinct = samples.slice(1).filter((row, index) => row.sequence > samples[index].sequence);
     const timings = (field) => summary(distinct.map((row) => row[field]));
+    const enabledCount = (field) => distinct.some((row) => typeof row[field] === 'boolean') ?
+      distinct.filter((row) => row[field] === true).length : null;
     const latency = timings('latency');
     if (!latency) return null;
     return {
@@ -388,7 +404,11 @@
       analysis_fps:rounded(frames / elapsed), source:last.source, profile:last.profile, backend:last.backend,
       skipped_frames:first.skipped !== null && last.skipped >= first.skipped && last.skipped !== null ? last.skipped - first.skipped : null,
       sampled_frame_ms:latency, detection_ms:timings('detector'), comparison_ms:timings('comparison'),
+      source_ms:timings('sourceTime'), capture_copy_ms:timings('copyTime'), frame_budget_ms:timings('budget'),
       preview_ms:timings('encoding'), dlpu_job_ms:timings('dlpu'),
+      preview_encoded_samples:enabledCount('previewEncoded'), sparse_nv12_samples:enabledCount('sparseNv12'),
+      focus_rejected:first.focusRejected !== null && last.focusRejected !== null && last.focusRejected >= first.focusRejected ?
+        last.focusRejected - first.focusRejected : null,
       process_cpu_percent:summary(samples.map((s) => s.cpu)), process_rss_bytes:summary(samples.map((s) => s.rss))
     };
   }
@@ -451,7 +471,14 @@
       diag('memory', mib(sample.rss));
       diag('request', p.capture_request || snapshot.settings?.capture_resolution);
       diag('source', active ? sample.source : null);
-      diag('preview', active ? size(p.preview_width, p.preview_height) : null);
+      const idle = t('Idle · on demand', 'בהמתנה · לפי בקשה');
+      diag('preview', sample.previewEncoded === false ? idle : active ? size(p.preview_width, p.preview_height) : null);
+      diag('conversion', sample.sparseNv12 === null ? null : sample.sparseNv12 ?
+        t('Selective NV12', 'המרת NV12 חלקית') : t('Full frame', 'תמונה מלאה'));
+      diag('copy', ms(sample.copyTime));
+      diag('source-ms', ms(sample.sourceTime));
+      diag('budget', ms(sample.budget));
+      $('diag-budget').classList.toggle('over-budget', sample.budget !== null && sample.latency > sample.budget);
       diag('profile', sample.profile);
       diag('tiles', active ? count(p.tile_passes) : null);
       diag('skipped', count(sample.skipped));
@@ -461,11 +488,12 @@
       diag('identity', active ? $('recognition-backend').textContent : null);
       diag('detection', ms(sample.detector));
       diag('comparison', ms(sample.comparison));
-      diag('encoding', ms(sample.encoding));
+      diag('encoding', sample.previewEncoded === false ? idle : ms(sample.encoding));
       diag('threads', count(p.cpu_threads));
       diag('uptime', sample.uptime === null ? null : Math.floor(sample.uptime / 3600) + 'h ' + Math.floor(sample.uptime % 3600 / 60) + 'm ' + Math.floor(sample.uptime % 60) + 's');
       diag('frames', count(sample.sequence));
       diag('rejected', count(counters.quality_rejected));
+      diag('focus-rejected', count(sample.focusRejected));
       diag('duplicates', count(counters.duplicates_suppressed));
       diag('stored', count(data.captures_count));
       diag('storage', metric(data.storage_bytes) !== null && metric(data.storage_limit_bytes) !== null
@@ -540,7 +568,8 @@
       // Configuration changes or a camera restart invalidate a timed run.
       const key = JSON.stringify([sample.source, sample.profile, sample.backend, p.cpu_threads,
         p.requested_fps, p.detector_width, snapshot.settings?.tiling, snapshot.settings?.max_identity_faces,
-        snapshot.settings?.crop_max_edge, snapshot.settings?.crop_jpeg_quality]);
+        snapshot.settings?.crop_max_edge, snapshot.settings?.crop_jpeg_quality, snapshot.settings?.capture_min_focus,
+        snapshot.settings?.capture_confirm_frames, snapshot.settings?.min_quality_score]);
       if (latest && (sample.sequence < latest.sequence || sample.uptime < latest.uptime)) chart.length = 0;
       // Camera uptime keeps chart spacing independent of transport jitter.
       const chartTime = sample.uptime === null ? sample.now : sample.uptime * 1000;

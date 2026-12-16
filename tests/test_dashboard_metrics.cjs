@@ -76,3 +76,29 @@ test('charts omit malformed data and leave gaps across missing samples', () => {
   assert.doesNotMatch(path, /NaN|Infinity/);
   assert.equal(chartPath([], 'fps'), '');
 });
+
+test('benchmarks separate on-demand encoding, pixel conversion, parallel capture and target frame budget', () => {
+  function sample(id, encoded) {
+    const data = snapshot(10 * id, id);
+    data.status.capture_policy = {focus_rejected:id * 2};
+    Object.assign(data.status.performance, {preview_encoded:encoded, preview_ms:encoded ? 17 : 0,
+      source_ms:10, capture_copy_ms:4, sparse_nv12:!encoded, target_fps:20});
+    return sampleOf(data, id * 1000);
+  }
+  const first = sample(1, false), last = sample(3, true);
+  assert.equal(first.encoding, null);
+  const report = benchmarkReport([first, sample(2, false), last, last]);
+  assert.equal(report.source_ms.median, 10);
+  assert.equal(report.capture_copy_ms.median, 4);
+  assert.equal(report.frame_budget_ms.median, 50);
+  assert.equal(report.preview_ms.samples, 1);
+  assert.equal(report.preview_ms.median, 17);
+  assert.equal(report.sparse_nv12_samples, 1);
+  assert.equal(report.preview_encoded_samples, 1);
+  assert.equal(report.focus_rejected, 4);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE/);
+  const legacy = benchmarkReport([sampleOf(snapshot(1, 1), 1), sampleOf(snapshot(2, 2), 2)]);
+  for (const key of ['source_ms','capture_copy_ms','frame_budget_ms','preview_encoded_samples','sparse_nv12_samples','focus_rejected']) {
+    assert.equal(legacy[key], null);
+  }
+});
