@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Itamar Shalev
 #include "face_quality.hpp"
+#include "capture_policy.hpp"
 #include "face_geometry.hpp"
 #include "edge_pipeline.hpp"
 #include <opencv2/imgcodecs.hpp>
@@ -11,6 +12,136 @@
 #include <stdexcept>
 
 namespace face_lab {
+namespace {
+// Use the existing 128-square luminance image. Restrict the estimate to the
+// inner face so sharp hair, background or the crop border cannot dominate it.
+constexpr int FaceSide = 128;
+constexpr int Inset = FaceSide / 8;
+constexpr int Core = FaceSide - 2 * Inset;
+constexpr int Count = Core * Core;
+
+template<std::size_t N>
+double percentile(const std::array<std::uint16_t, N>& histogram, int percent) {
+    int remaining = (Count * percent + 99) / 100;
+    for (std::size_t i = 0; i < histogram.size(); ++i) {
+        remaining -= histogram[i];
+        if (remaining <= 0) return static_cast<double>(i);
+    }
+    return 0;
+}
+
+// Median absolute diagonal detail rejects isolated edges. For independent
+// Gaussian noise the four-pixel difference has MAD = 2 * 0.67449 * sigma.
+double noise_estimate(const cv::Mat& gray) {
+    std::array<std::uint16_t, 511> detail{};
+    for (int y = Inset; y < Inset + Core; ++y) {
+        const auto* a = gray.ptr<uchar>(y);
+        const auto* b = gray.ptr<uchar>(y + 1);
+        for (int x = Inset; x < Inset + Core; ++x)
+            ++detail[std::abs(a[x] + b[x+1] - a[x+1] - b[x])];
+    }
+    return percentile(detail, 50) / 1.349;
+}
+
+struct Gradients {
+    double x, y;
+    std::array<double, 4> power;
+};
+
+// Bounded histograms keep isolated highlights from driving the score and
+// avoid sorting or retaining the image. Sobel on 8-bit input peaks at 1020.
+Gradients robust_gradients(const cv::Mat& gray, int kernel) {
+    cv::Mat smooth, dx, dy;
+    cv::GaussianBlur(gray, smooth, {kernel, kernel}, 0);
+    cv::Sobel(smooth, dx, CV_16S, 1, 0);
+    cv::Sobel(smooth, dy, CV_16S, 0, 1);
+    std::array<std::uint16_t, 1021> horizontal{}, vertical{};
+    std::int64_t xx = 0, yy = 0, xy = 0;
+    for (int y = Inset; y < Inset + Core; ++y) {
+        const auto* gx = dx.ptr<short>(y);
+        const auto* gy = dy.ptr<short>(y);
+        for (int x = Inset; x < Inset + Core; ++x) {
+            ++horizontal[std::abs(gx[x])];
+            ++vertical[std::abs(gy[x])];
+            xx += gx[x] * gx[x];
+            yy += gy[x] * gy[x];
+            xy += gx[x] * gy[x];
+        }
+    }
+    // Gradient power along the two axes and both diagonals. A diagonal is
+    // (gx +/- gy) / sqrt(2), so no additional convolution is necessary.
+    constexpr double scale = 1. / (64. * Count);
+    return {percentile(horizontal, 97) / 8., percentile(vertical, 97) / 8.,
+            {xx * scale, yy * scale, (.5 * (xx + yy) + xy) * scale, (.5 * (xx + yy) - xy) * scale}};
+}
+
+double capture_focus(const cv::Mat& gray, int source_side, bool ir) {
+    // Enlarging small faces correlates adjacent noise samples and masks some
+    // of their diagonal detail. Compensate before estimating edge strength.
+    const double noise = noise_estimate(gray) * std::max(1., double(FaceSide) / source_side);
+    const auto fine = robust_gradients(gray, 3);
+    const auto broad = robust_gradients(gray, 9);
+    const auto signal = [](double edge, double floor) {
+        return std::sqrt(std::max(0., edge * edge - floor * floor));
+    };
+    const auto combine = [](double a, double b) {
+        const auto weak = std::min(a, b);
+        return std::min(1.2 * weak, .75 * weak + .25 * std::max(a, b));
+    };
+    // Noise contributes much more to the fine gradient. Subtract approximate
+    // noise power separately at each scale. A broad (blurred) edge retains
+    // similar slopes at both scales. Motion can obscure just one direction.
+    const double x = signal(fine.x, .60 * noise), y = signal(fine.y, .60 * noise);
+    double ratio = combine(x / std::max(1., signal(broad.x, .17 * noise)),
+                           y / std::max(1., signal(broad.y, .17 * noise)));
+    const double detail = combine(x, y);
+    // Demand distributed detail, too. A few sharp horizontal contours can
+    // survive a sideways smear even when the rest of the face has lost focus.
+    double weakest = 255;
+    for (std::size_t i = 0; i < fine.power.size(); ++i) {
+        const double f = std::max(0., fine.power[i] - .24 * .24 * noise * noise);
+        const double b = std::max(1., broad.power[i] - .07 * .07 * noise * noise);
+        weakest = std::min(weakest, std::sqrt(f));
+        ratio = std::min(ratio, std::sqrt(f / b));
+    }
+    // Independent floors prevent contrast or sensor grain alone from earning
+    // a high score. These heuristic scales are in 8-bit luminance units.
+    const double exposure_scale = ir ? .8 : 1.;
+    const double strength = std::min((detail / exposure_scale - 3.) / 6.5,
+                                     (weakest / exposure_scale - 1.2) / 2.7);
+    const double acutance = (ratio - 1.10) / .31;
+    const double separation = (detail / std::max(1., noise) - .60) / .63;
+    return std::round(100 * std::clamp(std::min({strength, acutance, separation}), 0., 1.));
+}
+
+void encode_crop(FaceSample& sample, const cv::Mat& original, int edge_limit,
+                 int q, std::size_t max_bytes) {
+    // Crop from the original camera frame. Never enlarge a small face or
+    // replace a failed oversized encode with a full-frame image. If a detailed
+    // crop exceeds the per-file budget, first reduce quality then dimensions.
+    cv::Mat thumbnail;
+    for (;;) {
+        const double factor = std::min(1.0, static_cast<double>(edge_limit) / std::max(original.cols, original.rows));
+        if (factor >= 1.0) thumbnail = original;
+        else cv::resize(original, thumbnail,
+            cv::Size(std::max(1, static_cast<int>(original.cols * factor)), std::max(1, static_cast<int>(original.rows * factor))),
+            0, 0, cv::INTER_AREA);
+        for (int quality = q; ; quality = std::max(55, quality - 20)) {
+            auto image = jpeg_bytes(thumbnail, quality);
+            if (image.size() <= max_bytes) {
+                sample.thumbnail = std::move(image);
+                sample.crop_width = thumbnail.cols;
+                sample.crop_height = thumbnail.rows;
+                return;
+            }
+            if (quality == 55) break;
+        }
+        edge_limit = std::max(thumbnail.cols, thumbnail.rows) / 2;
+        if (edge_limit < 96) break;
+    }
+}
+}  // namespace
+
 std::string jpeg_bytes(const cv::Mat& bgr, int quality) {
     std::vector<unsigned char> output;
     if (!cv::imencode(".jpg", bgr, output, {cv::IMWRITE_JPEG_QUALITY, quality}))
@@ -19,8 +150,10 @@ std::string jpeg_bytes(const cv::Mat& bgr, int quality) {
 }
 
 FaceSample measure_face(const cv::Mat& source, const cv::Mat& row,
-                       const facelab::NormalizedBox& box, const Json& settings, bool make_thumbnail) {
+                       const facelab::NormalizedBox& box, const Json& settings,
+                       bool make_thumbnail, bool defer_jpeg) {
     FaceSample sample;
+    sample.focus_score = -1;  // Unmeasured, e.g. when saving is disabled.
     sample.box = box;
     if (source.empty() || source.type() != CV_8UC3 || row.rows != 1 || row.cols != 15 ||
         row.type() != CV_32FC1 || !cv::checkRange(row, true, nullptr)) {
@@ -49,8 +182,9 @@ FaceSample measure_face(const cv::Mat& source, const cv::Mat& row,
     }
     cv::Mat gray, normalized, laplacian;
     cv::cvtColor(source(crop), gray, cv::COLOR_BGR2GRAY);
-    cv::resize(gray, normalized, cv::Size(128, 128), 0, 0, cv::INTER_AREA);
-    cv::Laplacian(normalized, laplacian, CV_64F);
+    cv::resize(gray, normalized, cv::Size(FaceSide, FaceSide), 0, 0, cv::INTER_AREA);
+    // The 3x3 cross stencil is integral and fits in signed 16 bits.
+    cv::Laplacian(normalized, laplacian, CV_16S);
     cv::Scalar mean, deviation;
     cv::meanStdDev(laplacian, mean, deviation);
     sample.blur = deviation[0] * deviation[0];
@@ -89,31 +223,26 @@ FaceSample measure_face(const cv::Mat& source, const cv::Mat& row,
         sample.quality_reasons.push_back("low_quality_score");
     if (!make_thumbnail || !sample.quality_reasons.empty()) return sample;
 
-    // Crop from the original camera frame. Never enlarge a small face or
-    // replace a failed oversized encode with a full-frame image. If a detailed
-    // crop exceeds the per-file budget, first reduce quality then dimensions.
+    // These gates only control capture, never the live embedding or events.
+    // Skip JPEG encoding when the runtime would already discard the image.
+    const CaptureQualityLimits limits{settings.value("capture_min_detection_score", .90),
+        settings.value("capture_min_face_pixels", 100.), settings.value("capture_min_eye_distance", 32.),
+        settings.value("capture_min_sharpness", 60.), settings.value("capture_min_focus", 55.)};
+    sample.focus_score = capture_focus(normalized, std::min(crop.width, crop.height), ir);
+    if (!capture_quality_passes({sample.detection_score, sample.face_width, sample.face_height,
+            sample.eye_distance, sample.blur, sample.focus_score}, limits)) return sample;
+
     const auto max_bytes = settings.contains("crop_max_edge") ? 256U * 1024U : 32768U;
-    int edge_limit = std::clamp(settings.value("crop_max_edge", 320), 160, 1280);
-    const int q = std::clamp(settings.value("crop_jpeg_quality", 88), 55, 95);
-    cv::Mat thumbnail;
-    for (;;) {
-        const double factor = std::min(1.0, static_cast<double>(edge_limit) / std::max(crop.width, crop.height));
-        if (factor >= 1.0) thumbnail = source(crop);
-        else cv::resize(source(crop), thumbnail,
-            cv::Size(std::max(1, static_cast<int>(crop.width * factor)), std::max(1, static_cast<int>(crop.height * factor))),
-            0, 0, cv::INTER_AREA);
-        for (int quality = q; ; quality = std::max(55, quality - 20)) {
-            auto image = jpeg_bytes(thumbnail, quality);
-            if (image.size() <= max_bytes) {
-                sample.thumbnail = std::move(image);
-                sample.crop_width = thumbnail.cols;
-                sample.crop_height = thumbnail.rows;
-                return sample;
-            }
-            if (quality == 55) break;
-        }
-        edge_limit = std::max(thumbnail.cols, thumbnail.rows) / 2;
-        if (edge_limit < 96) break;
+    const int limit = std::clamp(settings.value("crop_max_edge", 320), 160, 1280);
+    const int quality = std::clamp(settings.value("crop_jpeg_quality", 88), 55, 95);
+    if (defer_jpeg) {
+        // Capture only OpenCV's shared view and scalar settings. The runtime
+        // evaluates at most one encoder per new best and never stores a view.
+        sample.encode_crop = [original = source(crop), limit, quality, max_bytes](FaceSample& out) {
+            encode_crop(out, original, limit, quality, max_bytes);
+        };
+    } else {
+        encode_crop(sample, source(crop), limit, quality, max_bytes);
     }
     return sample;
 }

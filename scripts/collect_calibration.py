@@ -184,12 +184,26 @@ class CameraClient:
 
 def frame_sequence(state: dict) -> int | None:
     status = state.get("status", {})
+    if not isinstance(status, dict):
+        return None
     seq = status.get("frame_seq")
     age = status.get("frame_age_seconds")
     if (status.get("running") is not True or type(seq) is not int or not 1 <= seq <= MAX_FRAME_SEQUENCE
             or type(age) not in (int, float) or not 0 <= age < 5 or not math.isfinite(age)):
         return None
-    return seq
+    # A cold request arms the on-demand encoder. Once warm, request only
+    # the sequence pinned to the JPEG, even when analysis is further ahead.
+    preview = status.get("preview")
+    if preview is None:
+        return seq
+    if not isinstance(preview, dict):
+        return None
+    encoded = preview.get("frame_seq")
+    age = preview.get("frame_age_seconds")
+    if (type(encoded) is not int or not 1 <= encoded <= seq
+            or type(age) not in (int, float) or not 0 <= age < 3 or not math.isfinite(age)):
+        return None
+    return encoded
 
 
 def jpeg_dimensions(data: bytes) -> tuple[int, int]:
@@ -293,8 +307,11 @@ def collect(client: CameraClient, output: Path, *, count: int = 150, interval: f
             if attempts >= attempts_limit or clock() - started >= max_seconds:
                 raise CameraError("collection_limit", "Collection stopped at its time or attempt limit. Partial images were kept; vary the scene and collect a new set.")
             attempts += 1
+            delay, warming = interval, False
             try:
-                sequence = frame_sequence(client.state())
+                state = client.state()
+                sequence = frame_sequence(state)
+                warming = sequence is not None and state["status"].get("preview", False) is None
                 if sequence is None or sequence == previous_seq:
                     report["stale_frames_skipped"] += 1
                 else:
@@ -316,6 +333,8 @@ def collect(client: CameraClient, output: Path, *, count: int = 150, interval: f
                     raise
                 if error.code == "frame_expired":
                     report["expired_frames_skipped"] += 1
+                    if warming:
+                        delay = min(interval, 0.25)
                 else:
                     report["transient_errors"] += 1
                     failures += 1
@@ -325,7 +344,7 @@ def collect(client: CameraClient, output: Path, *, count: int = 150, interval: f
             if len(hashes) < count:
                 remaining = max_seconds - (clock() - started)
                 if remaining > 0:
-                    sleep(min(interval, remaining))
+                    sleep(min(delay, remaining))
         report["completed"] = True
         return report
     except CameraError as error:

@@ -29,15 +29,63 @@ void sources() {
     check(!edge::bounded_mode({~0U,~0U,false}), "Overflowing modes rejected");
 }
 
+void uhd_windows() {
+    const edge::Mode nv12{3840,2160,true};
+    check(edge::sparse_source(nv12,true,false,false,false), "UHD single pass can sample NV12 directly");
+    check(!edge::sparse_source({3840,2160,false},true,false,false,false), "RGB uses full conversion");
+    check(!edge::sparse_source({1920,1080,true},true,false,false,false), "Other size uses full conversion");
+    check(!edge::sparse_source(nv12,false,false,false,false), "CPU path uses full resolution");
+    check(!edge::sparse_source(nv12,true,true,false,false), "Tiling requests full image");
+    check(!edge::sparse_source(nv12,true,false,true,false), "Motion guard requests full image");
+    check(!edge::sparse_source(nv12,true,false,false,true), "Preview requests full image");
+
+    const edge::FaceRow face{100,80,60,80,115,105,145,105,130,120,120,140,140,140,.97F};
+    const auto roi = edge::face_window(face,3840,2160);
+    check(roi.x < 100 && roi.y < 80 && roi.x + roi.width > 160 && roi.y + roi.height > 160,
+          "Window contains full face plus alignment context");
+    check(((roi.x | roi.y | roi.width | roi.height) & 1) == 0, "Window is chroma-aligned");
+    auto shifted = face;
+    for (int i=0; i<14; i+=2) {
+        if (i==2) continue;
+        shifted[i] += 3678;
+        shifted[i+1] += 1998;
+    }
+    const auto corner = edge::face_window(shifted,3840,2160);
+    check(corner.x + corner.width == 3840 && corner.y + corner.height == 2160,
+          "Corner window bounded at frame edge");
+    shifted[4] = std::numeric_limits<float>::infinity();
+    check(edge::face_window(shifted,3840,2160).width == 3840, "Invalid landmarks use full conversion");
+    auto bad = face;
+    std::fill(bad.begin()+4,bad.begin()+14,1.F);
+    check(edge::face_window(bad,3840,2160).width == 3840, "Degenerate alignment uses full conversion");
+    auto compact = face, full = face;
+    facelab::NormalizedBox mapped{}, direct{};
+    for (int i=0; i<14; ++i) full[i] *= 6;
+    const edge::Region frame{0,0,3840,2160};
+    check(edge::map_row(compact,frame,640,360,3840,2160,mapped) &&
+          edge::map_row(full,frame,3840,2160,3840,2160,direct) && full==compact &&
+          mapped.left==direct.left && mapped.bottom==direct.bottom, "UHD box and five landmarks unchanged");
+}
+
 void fps() {
     edge::RateControl control;
     check(control.configure("balanced", 30) == 5, "Start cautiously");
-    for (int i = 0; i < 10; ++i) control.observe(50., 0);
-    check(control.configure("balanced", 30) == 6, "Increase with headroom");
-    for (int i = 0; i < 12; ++i) control.observe(300., 0);
-    check(control.configure("balanced", 30) == 2, "Respond to measured processing time");
-    for (int i = 0; i < 4; ++i) control.observe(10., 1);
-    check(control.configure("balanced", 30) == 1, "Respond to dropped frames");
+    const auto window = [&](double ms, int drops = 0) {
+        const auto frames = std::max(2, control.configure("balanced", 30));
+        for (int i = 0; i < frames; ++i) control.observe(ms, i == 0 ? drops : 0);
+        return control.configure("balanced", 30);
+    };
+    check(window(50.) == 8, "Increase with measured headroom");
+    check(window(300.) == 2, "Respond to measured processing time");
+    check(window(10., 1) == 1, "Respond to dropped frames");
+    check(window(10.) == 1, "Wait for one clean window after backoff");
+    check(window(50.) == 4, "Recover after a transient load");
+    for (int i = 0; i < 6; ++i) check(window(50.) <= 15, "Never exceed measured budget");
+    check(control.configure("balanced", 30) == 15, "Recover to balanced rate");
+    check(window(20., 1) == 15, "A rare drop suppresses an increase");
+    check(window(20., 2) == 14 && window(20.) == 14, "Hold lower rate under intermittent pressure");
+    check(window(20., 2) == 13 && window(20.) == 13, "Do not oscillate between adjacent windows");
+    check(window(20.) == 16, "Resume after pressure subsides");
     for (int i = 0; i < 100; ++i) { control.configure("eco", 30); control.observe(1., 0); }
     check(control.configure("eco", 30) == 5, "Eco budget");
     check(control.configure("performance", 3) == 3, "Always obey the configured ceiling");
@@ -93,7 +141,7 @@ void tiles() {
 
 int main() {
     try {
-        sources(); fps(); zones(); tiles();
+        sources(); uhd_windows(); fps(); zones(); tiles();
         std::cout << checks << " edge pipeline checks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

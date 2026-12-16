@@ -4,6 +4,8 @@
 // a calibrated neural model. All model/contract files are temporary and removed.
 // Build with app/dlpu_detector.cpp app/dlpu_process.cpp and opencv4/glib-2.0.
 #include "dlpu_detector.hpp"
+#include "edge_pipeline.hpp"
+#include <opencv2/imgproc.hpp>
 #include "dlpu_protocol.hpp"
 
 #include <glib.h>
@@ -178,7 +180,56 @@ void wait_metadata(DlpuDetector& detector, const std::string& mode) {
     }
 }
 
+void check_uhd_pixels() {
+    namespace edge = face_lab::edge;
+    // Differential test against 0.4.0's full conversion and INTER_LINEAR.
+    // Include the extremes to exercise integer rounding and colour clipping.
+    cv::Mat nv12(3240, 3840, CV_8UC1), original, fast, reference, canvas;
+    cv::RNG rng(4187);
+    rng.fill(nv12, cv::RNG::UNIFORM, 0, 256);
+    cv::cvtColor(nv12, original, cv::COLOR_YUV2BGR_NV12);
+    cv::resize(original, reference, cv::Size(640, 360), 0, 0, cv::INTER_LINEAR);
+    face_lab::UhdNv12 sampler;
+    const auto& packed = sampler.detector_input(nv12);
+    expect(packed.cols == 640 && packed.rows == 360, "UHD detector sample layout");
+    cv::resize(packed, fast, reference.size(), 0, 0, cv::INTER_LINEAR);
+    expect(cv::norm(fast, reference, cv::NORM_INF) == 0, "Every UHD detector input byte must match");
+    auto a = face_lab::yunet::make_transform(original.cols, original.rows);
+    auto b = face_lab::yunet::make_transform(packed.cols, packed.rows);
+    expect(a.resized_width == b.resized_width && a.resized_height == b.resized_height &&
+           b.resized_width == 640 && b.resized_height == 360, "Detector shape and padding unchanged");
+    const auto contract = face_lab::yunet::parse_contract(fixture_contract("good"));
+    std::vector<std::uint8_t> before, after;
+    face_lab::yunet::quantize_bgr(contract, reference.ptr(), reference.total()*3, a, before);
+    face_lab::yunet::quantize_bgr(contract, fast.ptr(), fast.total()*3, b, after);
+    expect(before == after, "Every padded, quantized DLPU input byte must match");
+    const edge::FaceRow face{2617.5F,683,700,900,2780,925,3110,922,2920,1120,2800,1310,3070,1310,.95F};
+    const auto bounds = edge::face_window(face, 3840, 2160);
+    const cv::Rect roi(bounds.x,bounds.y,bounds.width,bounds.height);
+    expect(roi.area() < 3840*2160/2 && roi.x > 0 && roi.y > 0, "Nontrivial face conversion window");
+    canvas = cv::Mat::zeros(2160,3840,CV_8UC3);
+    for (const auto& rect: {roi,cv::Rect(3838,2158,2,2),cv::Rect(0,0,3840,80)}) {
+        face_lab::UhdNv12::convert_window(nv12, rect, canvas);
+        expect(cv::norm(original(rect), canvas(rect), cv::NORM_INF) == 0, "Native face window bytes match");
+    }
+    expect(canvas.at<cv::Vec3b>(100,10) == cv::Vec3b(0,0,0), "Pixels outside source window untouched");
+    bool rejected = false;
+    try { face_lab::UhdNv12::convert_window(nv12, cv::Rect(45,10,60,80), canvas); }
+    catch (const cv::Exception&) { rejected = true; }
+    expect(rejected, "Reject misaligned chroma window");
+    rejected = false;
+    try { sampler.detector_input(nv12.rowRange(0, 1620)); }
+    catch (const cv::Exception&) { rejected = true; }
+    expect(rejected, "Reject incomplete NV12 source");
+    nv12.setTo(cv::Scalar(128));
+    const auto& reused = sampler.detector_input(nv12);
+    cv::cvtColor(nv12, original, cv::COLOR_YUV2BGR_NV12);
+    expect(cv::norm(reused, original(cv::Rect(0,0,reused.cols,reused.rows)), cv::NORM_INF) == 0,
+           "Reused detector scratch must not retain old samples");
+}
+
 void run_checks() {
+    check_uhd_pixels();
     const cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(17, 88, 231));
     cv::Mat faces;
     {

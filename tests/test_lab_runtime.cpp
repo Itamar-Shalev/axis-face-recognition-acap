@@ -105,6 +105,7 @@ FaceSample sample(std::size_t index = 0, float x = .1F, float y = .1F) {
     result.face_height = 120;
     result.eye_distance = 40;
     result.blur = 120;
+    result.focus_score = 90;
     result.embedding = unit(index);
     result.thumbnail = kJpeg;
     return result;
@@ -399,6 +400,42 @@ void test_performance_settings_and_measurements() {
             "Saving settings cannot fabricate a new completed measurement");
 }
 
+void test_preview_on_demand() {
+    Fixture f;
+    post(f, "settings", Json::object(), 400);
+    auto issue = [&](const std::string& seq) {
+        return request(f, "GET", "frame", {}, {{"seq", seq}});
+    };
+    auto& runtime = *f.runtime;
+    face_lab::PerformanceSample metrics;
+    metrics.sparse_nv12 = true; metrics.source_ms = 3; metrics.capture_copy_ms = 2;
+    runtime.publish_frame({}, "", 3840, 2160, 10, &metrics);
+    auto status = state(f).at("status");
+    require(status.at("preview").is_null() && !runtime.preview_requested(), "Polling state should not start the JPEG encoder");
+    const auto perf = status.at("performance");
+    require(perf.at("sparse_nv12") && !perf.at("preview_encoded") && perf.at("source_ms") == 3 &&
+            perf.at("capture_copy_ms") == 2, "Source and parallel copy are reported separately");
+    require(issue("2").status == 404 && !runtime.preview_requested(), "Future frame requests must not start encoding");
+    require(issue("1").status == 404 && runtime.preview_requested(), "A cold frame request must activate the encoder");
+    runtime.publish_frame({sample()}, kJpeg, 3840, 2160, 10);
+    require(!runtime.preview_requested(), "Immediate re-encoding must be rate limited");
+    runtime.publish_frame({}, "", 3840, 2160, 10);
+    const auto live = state(f);
+    const auto preview = live.at("status").at("preview");
+    require(live.at("status").at("frame_seq") == 3 && preview.at("frame_seq") == 2 &&
+            live.at("faces").empty() && preview.at("faces").size() == 1, "The encoded sequence must own its overlay");
+    require(issue("2").body == kJpeg && issue("3").status == 404, "Never substitute a nearby frame");
+    post(f, "settings", {{"capture_min_focus", 70}});
+    require(state(f).at("status").at("preview").is_null() && issue("2").status == 404, "Settings changes clear old overlays");
+    runtime.publish_frame({sample()}, kJpeg, 3840, 2160, 10);
+    runtime.reload_gallery();
+    require(issue("4").status == 404, "Clearing identities must also invalidate cached previews");
+    runtime.set_running(false);
+    require(!runtime.preview_requested() && issue("4").status == 404 && !runtime.preview_requested(), "Stopping must expire the lease");
+    f.reopen();
+    require(f.runtime->settings().at("capture_min_focus") == 70, "Focus threshold must survive restart");
+}
+
 void test_bad_ids_files_and_frame_sequences() {
     Fixture fixture;
     auto response = request(fixture, "GET", "capture", {}, {{"id", "../../settings.json"}});
@@ -591,7 +628,7 @@ void test_profile_rejections_and_transactionality() {
         const auto failure = post(fixture, "person_upload", body, 422);
         require(failure.at("error") == "photo_quality", "Quality failures must use the actionable photo error");
     }
-    for (int variant = 0; variant < 6; ++variant) {
+    for (int variant = 0; variant < 7; ++variant) {
         fixture.runtime->set_upload_processor([&](const std::string&, const Json&) {
             auto value = sample();
             if (variant == 0) value.blur = std::numeric_limits<double>::quiet_NaN();
@@ -600,6 +637,7 @@ void test_profile_rejections_and_transactionality() {
             if (variant == 3) value.face_height = 50;
             if (variant == 4) value.embedding.clear();
             if (variant == 5) value.thumbnail = "invalid JPEG";
+            if (variant == 6) value.focus_score = 20;
             return value;
         });
         post(fixture, "person_upload", body, 422);
@@ -807,7 +845,9 @@ void test_frame_backend_measurement_association() {
     std::size_t observed = 0;
     start.store(true);
     try {
+        bool complete;
         do {
+            complete = done.load();
             const auto response = request(concurrent, "GET", "state");
             if (response.status != 200) { associated = false; break; }
             const auto snapshot = Json::parse(response.body);
@@ -825,7 +865,7 @@ void test_frame_backend_measurement_association() {
                     status.at("inference_ms") == sequence + 100;
             }
             std::this_thread::yield();
-        } while (!done.load());
+        } while (!complete);
     } catch (...) { reader_error = std::current_exception(); }
     publisher.join();
     if (publisher_error) std::rethrow_exception(publisher_error);
@@ -1062,6 +1102,7 @@ int main() {
         test_legacy_migration_and_temporal_quality();
         test_settings_atomicity_and_private_data();
         test_performance_settings_and_measurements();
+        test_preview_on_demand();
         test_bad_ids_files_and_frame_sequences();
         test_failed_enrollment_commit_leaves_no_orphan_portraits();
         test_profile_upload_groups_and_roundtrip();

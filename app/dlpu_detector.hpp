@@ -7,6 +7,16 @@
 #include <optional>
 
 namespace face_lab {
+// Only for the exact UHD NV12 and 640 x 360 active detector geometry.
+class UhdNv12 {
+public:
+    const cv::Mat& detector_input(const cv::Mat& raw);
+    // Only pixels inside the supplied even-aligned window are valid on return.
+    static void convert_window(const cv::Mat& raw, const cv::Rect& rect, cv::Mat& bgr);
+private:
+    cv::Mat packed_, bgr_, input_;
+};
+
 // Detection only. SFace and the private gallery format remain unchanged.
 class DlpuDetector {
 public:

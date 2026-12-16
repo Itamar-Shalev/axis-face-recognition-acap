@@ -20,9 +20,9 @@ std::vector<float> unit(std::size_t index = 0) {
 int main() {
     using namespace face_lab;
     const CaptureQualityLimits limits;
-    CaptureMeasurements clean{.97, 140, 160, 45, 100};
+    CaptureMeasurements clean{.97, 140, 160, 45, 100, 85};
     require(capture_quality_passes(clean, limits), "Clear faces should qualify");
-    for (int field = 0; field < 5; ++field) {
+    for (int field = 0; field < 6; ++field) {
         auto value = clean;
         switch (field) {
             case 0: value.detection = .89; break;
@@ -30,12 +30,13 @@ int main() {
             case 2: value.height = 99; break;
             case 3: value.eyes = 31; break;
             case 4: value.sharpness = 59; break;
+            case 5: value.focus = 54; break;
         }
         require(!capture_quality_passes(value, limits), "Every capture quality gate is required");
     }
     for (const auto invalid : {std::numeric_limits<double>::quiet_NaN(),
             std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
-        for (int field = 0; field < 5; ++field) {
+        for (int field = 0; field < 6; ++field) {
             auto value = clean;
             switch (field) {
                 case 0: value.detection = invalid; break;
@@ -43,14 +44,30 @@ int main() {
                 case 2: value.height = invalid; break;
                 case 3: value.eyes = invalid; break;
                 case 4: value.sharpness = invalid; break;
+                case 5: value.focus = invalid; break;
             }
             require(!capture_quality_passes(value, limits), "Nonfinite measurements must never pass");
         }
+        require(!capture_focus_passes(invalid, 0) && !capture_focus_passes(100, invalid),
+                "Invalid focus or minimum cannot qualify a capture");
+        require(!std::isfinite(capture_selection_rank(clean, invalid)), "Invalid quality resets selection");
     }
     auto low = clean; low.sharpness = 65;
     require(capture_quality_rank(clean) > capture_quality_rank(low), "Sharper qualified crop wins the window");
     auto oversized = clean; oversized.width = oversized.height = oversized.eyes = oversized.sharpness = 1e12;
     require(capture_quality_rank(oversized) <= 1, "Rank stays bounded for extreme measurements");
+    auto noisy = oversized; noisy.focus = 56;
+    require(capture_selection_rank(clean, 80) > capture_selection_rank(noisy, 98),
+            "Resolved detail wins over size and high raw variance");
+    require(capture_selection_rank(clean, 90) > capture_selection_rank(clean, 80),
+            "Quality breaks focus ties");
+    require(!capture_focus_passes(101, 0) && !capture_focus_passes(-1, 0) &&
+            !capture_focus_passes(55, -1), "Out-of-range focus and threshold fail closed");
+    require(capture_focus_passes(0, 0) && capture_focus_passes(55, 55) && capture_focus_passes(100, 100),
+            "Focus boundaries are inclusive and zero disables the extra floor");
+    require(!capture_quality_passes({.98, 500, 600, 200, 500}, limits), "Missing focus defaults to zero");
+    noisy.focus = -1;
+    require(!std::isfinite(capture_selection_rank(noisy, 90)), "Invalid focus cannot start a window");
 
     CaptureWindow window;
     auto decision = window.observe(.5, 100, 3);

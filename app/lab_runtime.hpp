@@ -29,6 +29,9 @@ struct FaceSample {
     double quality_score = -1, brightness = 0, contrast = 0;
     std::string zone;
     int crop_width = 0, crop_height = 0;
+    double focus_score = 0;
+    // Owned by a single analysis pass. Never retained in a track or history.
+    std::function<void(FaceSample&)> encode_crop;
 };
 
 struct VisibleFace {
@@ -58,6 +61,7 @@ public:
     std::vector<VisibleFace> publish_frame(std::vector<FaceSample> samples,
         std::string jpeg, int width, int height, double inference_ms,
         const PerformanceSample* performance = nullptr, const AccelerationStatus* acceleration = nullptr);
+    bool preview_requested() const;
     void record_performance(const PerformanceSample& performance);
     void record_acceleration(const AccelerationStatus& acceleration);
     void set_error(const std::string& error);

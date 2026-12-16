@@ -40,6 +40,8 @@ struct PerformanceSample {
     int preview_width = 0, preview_height = 0;
     bool motion_paused = false;
     std::vector<std::string> capture_resolutions;
+    bool preview_encoded = false, sparse_nv12 = false;
+    double capture_copy_ms = 0, source_ms = 0;
 };
 
 // One pending frame, not a FIFO. The consumer takes sole immutable ownership;

@@ -25,6 +25,8 @@ int main() {
     }
     check("capture_resolution", "3840x2160", true);
     check("capture_resolution", "8K", false);
+    for (int value : {0, 55, 100}) check("capture_min_focus", value, true);
+    for (const J& value : J::array({-1, 101, 30.5, true, "55"})) check("capture_min_focus", value, false);
     check("crop_max_edge", 1280, true);
     check("crop_max_edge", 1281, false);
     check("crop_jpeg_quality", 96, false);
