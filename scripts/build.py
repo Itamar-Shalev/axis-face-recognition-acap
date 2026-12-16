@@ -105,16 +105,23 @@ def validate_dlpu_candidate(directory: Path) -> tuple[bytes, dict]:
 
 # Allow reuse of the exact, previously shipped detector without exporting the
 # private conversion report or any representative images. This is a content
-# pin for one archive, not a general-purpose signature verifier.
+# pin for each archive, not a general-purpose signature verifier.
 BASE_EAP_SHA256 = "40cc4216ccfbc809c4e3457482181d8d46529023c4d82419ad1f522dbe534b41"
 BASE_MODEL_SHA256 = "32785a1ee488de7adf418a9cfa864b0e1c5a005a579b6f39900c9e8750aabfa5"
 BASE_CONTRACT_SHA256 = "e712679580b16a2458f562902134b31778a0f388b31637566150b3b679240e1e"
 
 
+SIGNED_040_SHA256 = "a606b702bf4bef8a562fcce1ec1e130d71000bceb799257324e3258f361738b4"
+SIGNED_040_CONTRACT_SHA256 = "85f7b259cbe855cab24560f00f2fef5475421a44a2517c28384cc7080159ba8a"
+
+
 def prior_detector(path: Path) -> tuple[bytes, dict]:
     data = _candidate_file(path, 96 * 1024 * 1024)
-    if hashlib.sha256(data).hexdigest() != BASE_EAP_SHA256:
-        raise ValueError("Expected the exact signed 0.3.0 EAP (SHA-256 mismatch)")
+    archive_hash = hashlib.sha256(data).hexdigest()
+    contract_hash = {BASE_EAP_SHA256: BASE_CONTRACT_SHA256,
+                     SIGNED_040_SHA256: SIGNED_040_CONTRACT_SHA256}.get(archive_hash)
+    if contract_hash is None:
+        raise ValueError("Expected the exact signed 0.3.0 or 0.4.0 EAP (SHA-256 mismatch)")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         def read_one(name, maximum, digest):
             entry = archive.getmember(name)
@@ -127,7 +134,7 @@ def prior_detector(path: Path) -> tuple[bytes, dict]:
             return content
         model = read_one("model/yunet_int8.tflite", MAX_DLPU_MODEL_BYTES, BASE_MODEL_SHA256)
         contract = _candidate_json(read_one("model/yunet_runtime.json", MAX_DLPU_CONTRACT_BYTES,
-                                             BASE_CONTRACT_SHA256))
+                                             contract_hash))
     if contract.get("model_sha256") != BASE_MODEL_SHA256 or contract.get("backend") != "a9-dlpu-tflite":
         raise ValueError("Incorrect contract for the shipped YuNet model")
     return model, contract
@@ -201,8 +208,8 @@ def main() -> int:
     )
     parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "models")
     detector = parser.add_mutually_exclusive_group()
-    detector.add_argument("--reuse-detector-from", type=Path, metavar="SIGNED_030_EAP",
-                          help="reuse the SHA-256 pinned YuNet model from the original signed 0.3.0 installer")
+    detector.add_argument("--reuse-detector-from", type=Path, metavar="SIGNED_EAP",
+                          help="reuse the SHA-256 pinned YuNet model from the signed 0.3.0 or 0.4.0 installer")
     detector.add_argument("--dlpu-candidate-dir", type=Path,
                         help="optional local YuNet candidate directory: int8 TFLite, conversion report and runtime contract; "
                              "requires at least 100 real calibration images and successful host checks")

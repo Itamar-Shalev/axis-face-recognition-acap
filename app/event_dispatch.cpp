@@ -509,7 +509,7 @@ private:
         set(CURLOPT_PROXY, "");  // Explicit app settings, not ambient proxy variables.
         set(CURLOPT_NOSIGNAL, 1L);
         set(CURLOPT_VERBOSE, 0L);
-        set(CURLOPT_USERAGENT, "FaceRecognitionLab/0.4.0");
+        set(CURLOPT_USERAGENT, "FaceRecognitionLab/0.4.1");
         set(CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min(config.webhook_timeout_ms, 1500)));
         set(CURLOPT_TIMEOUT_MS, static_cast<long>(config.webhook_timeout_ms));
         set(CURLOPT_SSL_VERIFYPEER, 1L);
